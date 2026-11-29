@@ -306,6 +306,12 @@ func describe(_ error: any Error) -> String {
             }
         }
     }
+    // Some context-window errors come from types that are not public (for
+    // example an `inferenceFailed` error during a tool call). Recognize them
+    // by their text.
+    if message.contains("context window") || message.contains("maximum allowed is") {
+        return "context||\(message)"
+    }
     if let e = error as? LanguageModelSession.GenerationError {
         switch e {
         case .exceededContextWindowSize: return "context||\(message)"

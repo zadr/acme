@@ -114,6 +114,28 @@ acme shows the quota in these places:
 With `auto`, acme changes to the on-device model when Private Cloud Compute
 stops for quota reasons. The change starts a new conversation.
 
+### Context window
+
+The on-device model has a small context window: 4,096 or 8,192 tokens,
+depending on the Mac and the macOS version. acme sizes everything from the
+window the model reports, at 2.5 bytes per token:
+
+- AGENTS.md gets 10% of the window.
+- One tool result gets at most 15% of the window.
+- The instructions, the tool schemas, and all tool results of a conversation
+  together get at most 60% of the window. The rest is room for your prompts
+  and the answers. When this share is used up, tools tell the model to answer
+  with what it has.
+- When the model makes the same tool call twice and gets the same result,
+  it gets a short note instead of the same text again.
+
+There is no limit on the number of tool calls. Long chats can still fill the
+window, because earlier prompts and answers stay in it. When that happens,
+acme starts a new conversation and tells you.
+
+To test how acme behaves on a smaller window than your Mac has, set
+`ACME_CONTEXT_TOKENS` (for example `ACME_CONTEXT_TOKENS=4096`).
+
 ### Private Cloud Compute needs an entitlement
 
 Apple allows Private Cloud Compute requests only from programs that have the
@@ -205,9 +227,9 @@ in this order:
 Deeper files are more specific. When the text is too long for the budget,
 acme keeps the deeper files. acme removes `<!-- comments -->`.
 
-The budget has no fixed maximum. By default it is the model's context size in
-bytes (about a quarter of the context window): about 8 KB for the on-device
-model and about 32 KB for Private Cloud Compute. Set any size with
+The budget has no fixed maximum. By default it is 10% of the model's context
+window (see "Context window" below): about 1 KB on a model with 4,096 tokens,
+2 KB with 8,192 tokens, and 8 KB on Private Cloud Compute. Set any size with
 `agentsMd.budget` in the config file.
 
 Turn it off with `--disable agents_md`.
@@ -423,10 +445,11 @@ ACME_LIVE=1 scripts/check.sh test asan tsan live   # also call the real model
 | `fuzz` | Runs each `cargo fuzz` target (13 targets) for `FUZZ_SECONDS`. |
 | `live` | Tests with the real model, and the ACP smoke test. |
 
-> **Status: Kani does not pass yet.** On the current code, 5 of 20 proofs pass
+> **Status: Kani does not pass yet.** On the current code, 6 of 21 proofs pass
 > (`sink::buf_is_bounded_and_valid`, `tools::group_names_round_trip`,
 > `policy::mode_names_round_trip`, `config::project_never_loosens`,
-> `models::pick_only_returns_usable_models`). 2 time out after 10 minutes
+> `models::pick_only_returns_usable_models`,
+> `prompt::tool_room_keeps_context_bounded`). 2 time out after 10 minutes
 > (`models::status_names_round_trip`, `time::civil_round_trip`). 13 have not
 > finished a run on the current code yet. Work continues; this note changes
 > when all proofs pass. All other checks in the table pass.
@@ -442,6 +465,7 @@ The Kani proofs are meant to show, for example:
 - The JSON reader and the shell reader do not panic on small inputs.
 - Paths after normalization are absolute and have no `.` or `..`.
 - The AGENTS.md text never exceeds its budget.
+- Tool results never push the context past its share of the window.
 - Integer output and dates convert back exactly.
 
 The fuzz targets check the same properties on larger inputs. They also
@@ -495,8 +519,8 @@ scripts/acp_smoke.py         ACP test client
 
 - The on-device model is small. It sometimes does not call a tool, calls the
   wrong tool, or misses bugs.
-- The context window is small. When a conversation is too long, acme starts a
-  new one.
+- The context window is small. Tool results are cut to fit (see "Context
+  window"). When a conversation is too long, acme starts a new one.
 - Ctrl-C stops acme immediately. In ACP, `session/cancel` stops a turn.
 - The permission policy is not a sandbox. Commands run as your user.
 

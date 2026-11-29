@@ -4,6 +4,7 @@ use crate::StringSink;
 use crate::agent::{Agent, Approval, Events, ToolEntry};
 use acme_core::json::{Val, Writer};
 use acme_core::mcp::{self, ToolHost};
+use acme_core::models::ModelId;
 use acme_core::sink::Sink;
 use acme_core::tools::{Kind, Shape};
 use std::io::{BufRead, Write};
@@ -49,9 +50,11 @@ impl ToolHost for Host {
     fn call(&mut self, name: &str, args: Option<Val<'_>>, text: &mut dyn Sink) -> bool {
         self.agent.reset_cancel();
         let args = args.map_or("{}", |a| a.raw());
-        match self.agent.handle(&self.entries, name, args, 0, "") {
+        // Built-in tools served over MCP do not use a model; the model only
+        // matters for the AGENTS.md budget of `load_agents_md`.
+        match self.agent.handle(&self.entries, name, args, 0, "", ModelId::OnDevice) {
             Ok(out) => {
-                let _ = acme_core::prompt::put_tool_output(&out, text);
+                let _ = acme_core::prompt::put_tool_output(&out, acme_core::prompt::MCP_TOOL_OUTPUT, text);
                 true
             }
             Err(e) => {

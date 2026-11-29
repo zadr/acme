@@ -18,8 +18,10 @@ use acme_core::policy::{Action, Decision, Mode, Policy};
 use acme_core::prompt;
 use acme_core::shell;
 use acme_core::tools::{self, Call, Group, Kind, Shape, ToolDef};
+use std::collections::HashSet;
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -305,7 +307,7 @@ pub struct Agent {
 }
 
 const DENIED: &str = "The user denied this tool call. Do not try it again. Tell the user what you wanted to do.";
-const DEFAULT_AGENTS_MD_BUDGET: usize = 6 * 1024;
+const MIN_CONTEXT_TOKENS: usize = 4096;
 
 impl Agent {
     /// Builds the agent and starts MCP servers. Returns warnings for servers that failed.
@@ -541,16 +543,27 @@ impl Agent {
         (merged, files.into_iter().map(|(p, _)| p).collect())
     }
 
-    /// AGENTS.md budget for a model: the setting, or the model's context size in bytes
-    /// (about a quarter of its context window).
+    /// Context window of a model, in tokens. The smallest window Apple ships
+    /// (4096) when the model does not report one.
+    /// `ACME_CONTEXT_TOKENS` overrides it, to test small windows on a Mac with a larger one.
+    pub fn context_tokens(&self, model: ModelId) -> usize {
+        if let Some(t) = std::env::var("ACME_CONTEXT_TOKENS")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+        {
+            return t;
+        }
+        let report = fm::models_report();
+        models::find(&report, model)
+            .and_then(|m| m.context_size)
+            .and_then(|c| usize::try_from(c).ok())
+            .unwrap_or(MIN_CONTEXT_TOKENS)
+    }
+
+    /// AGENTS.md budget for a model: the setting, or a share of its context window.
     pub fn agents_md_budget(&self, model: ModelId) -> usize {
-        self.agents_md_budget.unwrap_or_else(|| {
-            let report = fm::models_report();
-            models::find(&report, model)
-                .and_then(|m| m.context_size)
-                .and_then(|c| usize::try_from(c).ok())
-                .unwrap_or(DEFAULT_AGENTS_MD_BUDGET)
-        })
+        self.agents_md_budget
+            .unwrap_or_else(|| prompt::bytes_for(self.context_tokens(model), prompt::AGENTS_MD_SHARE))
     }
 
     /// Starts a model session for `persona_name`.
@@ -595,12 +608,35 @@ impl Agent {
         } else {
             String::new()
         };
+        let window = self.context_tokens(model);
+        let base_bytes = instructions.len()
+            + specs
+                .iter()
+                .map(|t| t.name.len() + t.description.len() + t.parameters_json.len())
+                .sum::<usize>();
+        // Bytes of tool results given to the model in this session.
+        let used = Arc::new(AtomicUsize::new(0));
+        // Results this session has already given the model, by hash. A small
+        // model often repeats a call; sending the same text again only fills
+        // the context window.
+        let seen: Arc<Mutex<HashSet<u64>>> = Arc::new(Mutex::new(HashSet::new()));
         let handler: fm::ToolHandler = Arc::new(move |name: &str, args: &str| {
-            let out = match me.handle(&entries, name, args, depth, &label) {
+            let out = match me.handle(&entries, name, args, depth, &label, model) {
                 Ok(s) => s,
                 Err(e) => format!("error: {e}"),
             };
-            text(|o| prompt::put_tool_output(&out, o))
+            let room = prompt::tool_room(window, base_bytes, used.load(Ordering::SeqCst));
+            if room < prompt::MIN_TOOL_ROOM {
+                return String::from(prompt::CONTEXT_FULL_NOTE);
+            }
+            let out = text(|o| prompt::put_tool_output(&out, room, o));
+            let mut h = DefaultHasher::new();
+            (name, args, &out).hash(&mut h);
+            if seen.lock().is_ok_and(|mut s| !s.insert(h.finish())) {
+                return format!("Same result as your earlier `{name}` call with these arguments. Use that result.");
+            }
+            used.fetch_add(out.len(), Ordering::SeqCst);
+            out
         });
         let s = fm::Session::new(model, &instructions, &specs, handler).map_err(|e| e.to_string())?;
         Ok((s, names))
@@ -682,6 +718,7 @@ impl Agent {
         args_json: &str,
         depth: usize,
         label: &str,
+        model: ModelId,
     ) -> Result<String, String> {
         if self.cancel.load(Ordering::SeqCst) {
             return Err(String::from("cancelled"));
@@ -698,7 +735,7 @@ impl Agent {
                 let call = tools::parse_call(def.name, Some(args)).map_err(|e| text(|o| e.put_description(o)))?;
                 let title = format!("{label}{}", text(|o| call.put_title(o)));
                 self.events.tool_start(&id, name, &title, call.kind(), args_json);
-                let r = self.run_builtin(&id, &title, &call, depth);
+                let r = self.run_builtin(&id, &title, &call, depth, model);
                 self.finish(&id, r)
             }
             Target::Mcp(i, tool) => {
@@ -734,7 +771,14 @@ impl Agent {
         r
     }
 
-    fn run_builtin(self: &Arc<Self>, id: &str, title: &str, call: &Call<'_>, depth: usize) -> Result<String, String> {
+    fn run_builtin(
+        self: &Arc<Self>,
+        id: &str,
+        title: &str,
+        call: &Call<'_>,
+        depth: usize,
+        model: ModelId,
+    ) -> Result<String, String> {
         let kind = call.kind();
         let at = |p: &Option<JStr<'_>>| exec::resolve(&self.cwd, &p.map(decoded).unwrap_or_else(|| String::from(".")));
         let check_read =
@@ -747,7 +791,7 @@ impl Agent {
                 let dir = at(path);
                 check_read(&dir)?;
                 go();
-                let (merged, files) = self.agents_md(&dir, self.agents_md_budget(ModelId::OnDevice));
+                let (merged, files) = self.agents_md(&dir, self.agents_md_budget(model));
                 if files.is_empty() {
                     Ok(String::from("No AGENTS.md files apply here."))
                 } else {
