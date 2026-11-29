@@ -61,7 +61,7 @@ for step in "${steps[@]}"; do
       else
         sanitize cfi -Clinker-plugin-lto -Clinker=clang -Clink-arg=-fuse-ld=lld
       fi ;;
-    kani) say "kani"; (cd crates/acme-core && cargo kani) ;;
+    kani) say "kani"; (cd crates/acme-core && cargo kani -Z function-contracts -Z stubbing) ;;
     fuzz)
       say "fuzz (${FUZZ_SECONDS}s per target)"
       for t in $(cd fuzz && cargo +nightly fuzz list); do

@@ -441,18 +441,19 @@ ACME_LIVE=1 scripts/check.sh test asan tsan live   # also call the real model
 | `miri` | Runs the tests of both crates in Miri. |
 | `asan`, `tsan`, `rtsan` | Runs the tests under AddressSanitizer, ThreadSanitizer, and RealtimeSanitizer. With `ACME_LIVE=1`, the tests also call the real model through the Swift bridge. |
 | `msan`, `lsan`, `cfi` | MemorySanitizer, LeakSanitizer, and CFI for acme-core. They run on Linux only; on macOS the step prints why it is skipped. They have not been run yet. |
-| `kani` | Proves properties of acme-core with the Kani model checker. |
+| `kani` | Proves properties of acme-core with the Kani model checker. Uses Kani's `-Z function-contracts` and `-Z stubbing`: some steps are proven on their own (with a contract) and then used in larger proofs. |
 | `fuzz` | Runs each `cargo fuzz` target (13 targets) for `FUZZ_SECONDS`. |
 | `live` | Tests with the real model, and the ACP smoke test. |
 
-> **Status: Kani does not pass yet.** On the current code, 6 of 21 proofs pass
-> (`sink::buf_is_bounded_and_valid`, `tools::group_names_round_trip`,
-> `policy::mode_names_round_trip`, `config::project_never_loosens`,
+> **Status: Kani does not pass yet.** On the current code, 10 of 24 proofs
+> pass: `config::project_never_loosens`,
 > `models::pick_only_returns_usable_models`,
-> `prompt::tool_room_keeps_context_bounded`). 2 time out after 10 minutes
-> (`models::status_names_round_trip`, `time::civil_round_trip`). 13 have not
-> finished a run on the current code yet. Work continues; this note changes
-> when all proofs pass. All other checks in the table pass.
+> `prompt::tool_room_keeps_context_bounded`, `policy::mode_names_round_trip`,
+> `sink::buf_is_bounded_and_valid`, `tools::group_names_round_trip`, and the
+> four `time` proofs. 1 times out after 10 minutes
+> (`models::status_names_round_trip`). 13 have not finished a run on the
+> current code yet. Work continues; this note changes when all proofs pass.
+> All other checks in the table pass.
 
 The Kani proofs are meant to show, for example:
 
@@ -466,7 +467,9 @@ The Kani proofs are meant to show, for example:
 - Paths after normalization are absolute and have no `.` or `..`.
 - The AGENTS.md text never exceeds its budget.
 - Tool results never push the context past its share of the window.
-- Integer output and dates convert back exactly.
+- Integer output converts back exactly. Dates convert back exactly for any
+  day within about ±1 million years (the date steps are proven one by one
+  with contracts, then the round trip is proven from those contracts).
 
 The fuzz targets check the same properties on larger inputs. They also
 compare new code with the earlier allocating code where it was rewritten
