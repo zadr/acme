@@ -72,8 +72,7 @@ pub const BUILTINS: &[Persona<'static>] = &[
         name: "default",
         description: "General coding helper.",
         instructions: "You are acme, a small coding assistant that runs on this Mac. \
-Answer in short, plain sentences. For greetings and general questions, answer directly without tools. \
-When a question is about files, look at them with tools instead of guessing. When you change a file, say what you changed.",
+Answer in short, plain sentences. Do not guess file contents. When you change a file, say what you changed.",
         tools: ToolAccess::All,
     },
     Persona {

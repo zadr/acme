@@ -44,10 +44,7 @@ pub fn put_instructions(i: &Inputs<'_>, s: &mut dyn Sink) -> Result<(), Full> {
         }
         s.put(
             ". Use a tool only when the user asks about files, code, or this computer. \
-If the message is a greeting, a test, small talk, or a question about you, answer it directly and call no tools. \
-Never search for the words of the user's message. \
-Relative paths start at the current folder. Do not read the same file twice. \
-If a tool says the user denied it, do not try again.",
+Paths are relative to the current folder. Do not read a file twice. If the user denies a tool, do not retry.",
         )?;
     }
     if let Some(p) = i.parent {
@@ -57,7 +54,7 @@ If a tool says the user denied it, do not try again.",
     }
     if i.agents_md.trim().is_empty() {
         // Having no AGENTS.md is normal. Say so, so the model does not go looking.
-        s.put("\nThere are no project instructions (no AGENTS.md) for this folder. Do not look for them.")?;
+        s.put("\nNo AGENTS.md applies here; do not look for one.")?;
     } else {
         s.put("\n\n# Project instructions (AGENTS.md)\n")?;
         s.put(i.agents_md.trim())?;
@@ -171,7 +168,7 @@ mod tests {
         )
         .unwrap();
         assert!(b.as_str().contains("no tools"));
-        assert!(b.as_str().contains("no AGENTS.md") && !b.as_str().contains("# Project instructions"));
+        assert!(b.as_str().contains("No AGENTS.md") && !b.as_str().contains("# Project instructions"));
         let big = [b'x'; 10_000];
         let max = bytes_for(4096, TOOL_OUTPUT_SHARE);
         assert_eq!(max, 1536);
