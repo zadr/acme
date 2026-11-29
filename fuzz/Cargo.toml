@@ -1,0 +1,109 @@
+[package]
+name = "acme-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+acme-core = { path = "../crates/acme-core" }
+
+[workspace]
+members = ["."]
+
+[profile.release]
+debug = 1
+
+[[bin]]
+name = "json"
+path = "fuzz_targets/json.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "rpc"
+path = "fuzz_targets/rpc.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "shell"
+path = "fuzz_targets/shell.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "policy"
+path = "fuzz_targets/policy.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "config"
+path = "fuzz_targets/config.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "acp"
+path = "fuzz_targets/acp.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "mcp"
+path = "fuzz_targets/mcp.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "persona"
+path = "fuzz_targets/persona.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "agents_md"
+path = "fuzz_targets/agents_md.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "cli"
+path = "fuzz_targets/cli.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "path"
+path = "fuzz_targets/path.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "models"
+path = "fuzz_targets/models.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "path_equiv"
+path = "fuzz_targets/path_equiv.rs"
+test = false
+doc = false
+bench = false

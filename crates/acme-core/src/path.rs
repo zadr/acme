@@ -1,0 +1,265 @@
+//! Lexical path handling for `/`-separated absolute paths. No allocation.
+//!
+//! This does not touch the file system. The binary resolves symlinks first
+//! (with `canonicalize`) and then uses these functions for policy checks.
+
+/// Longest normalized path, in bytes. macOS allows 1024 (`PATH_MAX`).
+pub const MAX_PATH: usize = 4096;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TooLong;
+
+/// A normalized absolute path in a fixed buffer. The text is stored at the end
+/// of the buffer because [`normalize`] builds it from the last segment back.
+pub struct PathBuf<const N: usize = MAX_PATH> {
+    bytes: [u8; N],
+    start: usize,
+}
+
+impl<const N: usize> PathBuf<N> {
+    pub fn as_str(&self) -> &str {
+        self.bytes
+            .get(self.start..)
+            .and_then(|b| core::str::from_utf8(b).ok())
+            .unwrap_or("/")
+    }
+
+    fn prepend(&mut self, s: &[u8]) -> Result<(), TooLong> {
+        let new_start = self.start.checked_sub(s.len()).ok_or(TooLong)?;
+        self.bytes
+            .get_mut(new_start..self.start)
+            .ok_or(TooLong)?
+            .copy_from_slice(s);
+        self.start = new_start;
+        Ok(())
+    }
+}
+
+/// Walks the `/`-separated segments of `s` from the last to the first.
+struct RevSegments<'a> {
+    s: &'a str,
+    end: usize,
+    done: bool,
+}
+
+impl<'a> RevSegments<'a> {
+    fn new(s: &'a str) -> Self {
+        RevSegments {
+            s,
+            end: s.len(),
+            done: false,
+        }
+    }
+}
+
+impl<'a> Iterator for RevSegments<'a> {
+    type Item = &'a str;
+
+    fn next(&mut self) -> Option<&'a str> {
+        if self.done {
+            return None;
+        }
+        let b = self.s.as_bytes();
+        let mut i = self.end;
+        while i > 0 && b.get(i - 1) != Some(&b'/') {
+            i -= 1;
+        }
+        let seg = self.s.get(i..self.end).unwrap_or("");
+        if i == 0 {
+            self.done = true;
+        } else {
+            self.end = i - 1;
+        }
+        Some(seg)
+    }
+}
+
+/// Joins `p` onto `base` (unless `p` is absolute) and removes `.`, `..` and
+/// repeated slashes. The result is always absolute. `..` never goes above `/`.
+///
+/// Segments are read backwards: each `..` skips the next real segment, so
+/// no list of segments is needed.
+pub fn normalize<const N: usize>(base: &str, p: &str) -> Result<PathBuf<N>, TooLong> {
+    let mut out = PathBuf {
+        bytes: [0; N],
+        start: N,
+    };
+    let relative = p.as_bytes().first() != Some(&b'/');
+    let base_segments = RevSegments::new(if relative { base } else { "" });
+    let mut skip = 0usize;
+    for seg in RevSegments::new(p).chain(base_segments) {
+        match seg.as_bytes() {
+            b"" | b"." => {}
+            b".." => skip = skip.saturating_add(1),
+            _ if skip > 0 => skip -= 1,
+            bytes => {
+                out.prepend(bytes)?;
+                out.prepend(b"/")?;
+            }
+        }
+    }
+    if out.start == N {
+        out.prepend(b"/")?;
+    }
+    Ok(out)
+}
+
+/// True when `prefix` is the start of `bytes`.
+fn starts_with_bytes(bytes: &[u8], prefix: &[u8]) -> bool {
+    if prefix.len() > bytes.len() {
+        return false;
+    }
+    for i in 0..prefix.len() {
+        if bytes.get(i) != prefix.get(i) {
+            return false;
+        }
+    }
+    true
+}
+
+/// True when normalized `path` is `root` or inside it. False when either is
+/// longer than `N` bytes, so an over-long path is never trusted.
+pub fn is_within_n<const N: usize>(root: &str, path: &str) -> bool {
+    let (Ok(root), Ok(path)) = (normalize::<N>("/", root), normalize::<N>("/", path)) else {
+        return false;
+    };
+    let (r, p) = (root.as_str().as_bytes(), path.as_str().as_bytes());
+    if r == b"/" {
+        return true;
+    }
+    starts_with_bytes(p, r) && (p.len() == r.len() || p.get(r.len()) == Some(&b'/'))
+}
+
+pub fn is_within(root: &str, path: &str) -> bool {
+    is_within_n::<MAX_PATH>(root, path)
+}
+
+/// Parent directory of a normalized absolute path (`/` for `/`).
+pub fn parent(path: &str) -> &str {
+    let bytes = path.as_bytes();
+    let mut i = bytes.len();
+    while i > 0 {
+        i -= 1;
+        if bytes.get(i) == Some(&b'/') {
+            return if i == 0 { "/" } else { path.get(..i).unwrap_or("/") };
+        }
+    }
+    "/"
+}
+
+/// Calls `f` with each directory from `top` down to `dir`, inclusive.
+/// Calls nothing when `dir` is not inside `top`.
+pub fn chain(top: &str, dir: &str, mut f: impl FnMut(&str)) -> Result<(), TooLong> {
+    let top = normalize::<MAX_PATH>("/", top)?;
+    let dir = normalize::<MAX_PATH>("/", dir)?;
+    let (t, d) = (top.as_str(), dir.as_str());
+    if !is_within(t, d) {
+        return Ok(());
+    }
+    f(t);
+    let b = d.as_bytes();
+    let from = if t == "/" { 1 } else { t.len() + 1 };
+    for i in from..=b.len() {
+        if (i == b.len() || b.get(i) == Some(&b'/'))
+            && let Some(prefix) = d.get(..i)
+            && prefix.len() > t.len()
+        {
+            f(prefix);
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{
+        format,
+        string::{String, ToString},
+        vec,
+        vec::Vec,
+    };
+
+    fn n(base: &str, p: &str) -> String {
+        normalize::<MAX_PATH>(base, p).unwrap().as_str().to_string()
+    }
+
+    #[test]
+    fn normalizes() {
+        assert_eq!(n("/a/b", "c/../d"), "/a/b/d");
+        assert_eq!(n("/a/b", "/x//y/./"), "/x/y");
+        assert_eq!(n("/a", "../../../.."), "/");
+        assert_eq!(n("", ""), "/");
+        assert_eq!(n("/a", "x/../../b"), "/b");
+        assert!(normalize::<4>("/", "/abcd").is_err());
+    }
+
+    #[test]
+    fn within() {
+        assert!(is_within("/a/b", "/a/b"));
+        assert!(is_within("/a/b", "/a/b/c"));
+        assert!(!is_within("/a/b", "/a/bc"));
+        assert!(!is_within("/a/b", "/a/b/../c"));
+        assert!(is_within("/", "/anything"));
+        assert!(is_within("/a/b/", "/a/b/c"));
+        assert!(!is_within_n::<4>("/a", "/a/bcdef"));
+    }
+
+    #[test]
+    fn chains() {
+        let mut v = Vec::new();
+        chain("/r", "/r/a/b", |d| v.push(d.to_string())).unwrap();
+        assert_eq!(v, ["/r", "/r/a", "/r/a/b"]);
+        v.clear();
+        chain("/", "/a", |d| v.push(d.to_string())).unwrap();
+        assert_eq!(v, ["/", "/a"]);
+        v.clear();
+        chain("/r", "/x", |d| v.push(d.to_string())).unwrap();
+        assert!(v.is_empty());
+        assert_eq!(parent("/a/b"), "/a");
+        assert_eq!(parent("/a"), "/");
+    }
+}
+
+#[cfg(kani)]
+mod proofs {
+    use super::*;
+
+    /// Paths built from a small alphabet: '/', '.', 'a'.
+    fn small_path(buf: &mut [u8; 4]) -> &str {
+        let n: usize = kani::any_where(|n| *n <= 4);
+        for slot in buf.iter_mut() {
+            let c: u8 = kani::any_where(|c| *c < 3);
+            *slot = match c {
+                0 => b'/',
+                1 => b'.',
+                _ => b'a',
+            };
+        }
+        core::str::from_utf8(buf.get(..n).unwrap_or(&[])).unwrap_or("")
+    }
+
+    #[kani::proof]
+    #[kani::unwind(12)]
+    fn normalize_is_absolute_and_clean() {
+        let mut buf = [0u8; 4];
+        let p = small_path(&mut buf);
+        let Ok(out) = normalize::<16>("/r", p) else { return };
+        let n = out.as_str();
+        assert!(n.starts_with('/'));
+        assert!(!n.contains("//"));
+        assert!(!RevSegments::new(n).any(|s| s == "." || s == ".."));
+    }
+
+    #[kani::proof]
+    #[kani::unwind(12)]
+    fn dotdot_cannot_escape_root() {
+        let mut buf = [0u8; 4];
+        let p = small_path(&mut buf);
+        let Ok(joined) = normalize::<16>("/a", p) else { return };
+        // A relative path without ".." stays inside the base.
+        if !p.starts_with('/') && !p.contains("..") {
+            assert!(is_within_n::<16>("/a", joined.as_str()));
+        }
+    }
+}

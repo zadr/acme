@@ -1,0 +1,20 @@
+[workspace]
+resolver = "3"
+members = ["crates/acme-core", "crates/acme"]
+exclude = ["fuzz"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+license = "MIT"
+repository = "https://github.com/zadr/acme"
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true

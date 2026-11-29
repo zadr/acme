@@ -1,0 +1,3 @@
+[env]
+# Foundation Models needs macOS 26. The Swift bridge is built for this target too.
+MACOSX_DEPLOYMENT_TARGET = "26.0"

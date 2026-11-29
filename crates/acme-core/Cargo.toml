@@ -1,0 +1,13 @@
+[package]
+name = "acme-core"
+description = "no_std core for acme: JSON, JSON-RPC, permission policy, AGENTS.md, personas, MCP and ACP protocol state machines"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+
+[lints]
+workspace = true

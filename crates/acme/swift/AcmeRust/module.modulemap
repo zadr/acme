@@ -1,0 +1,4 @@
+module AcmeRust {
+    header "AcmeRust.h"
+    export *
+}

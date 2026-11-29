@@ -1,0 +1,19 @@
+[package]
+name = "acme"
+description = "A small coding agent CLI on Apple Foundation Models, with ACP and MCP"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+build = "build.rs"
+
+[[bin]]
+name = "acme"
+path = "src/main.rs"
+
+[dependencies]
+acme-core = { path = "../acme-core" }
+
+[lints]
+workspace = true
