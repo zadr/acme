@@ -11,7 +11,7 @@ fuzz_target!(|s: &str| {
     assert_eq!(sum.programs, n);
     // A small word buffer only adds `complex`, never hides a program it could read.
     let mut small = 0usize;
-    let s2 = shell::analyze_n::<8>(s, &mut |_| small += 1);
+    let s2 = shell::analyze_bytes::<8>(s.as_bytes(), &mut |_| small += 1);
     assert!(small <= n);
     if !s2.complex {
         assert_eq!(small, n);

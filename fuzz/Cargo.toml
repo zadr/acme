@@ -107,3 +107,24 @@ path = "fuzz_targets/path_equiv.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "shell_equiv"
+path = "fuzz_targets/shell_equiv.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "json_equiv"
+path = "fuzz_targets/json_equiv.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "rpc_int_id"
+path = "fuzz_targets/rpc_int_id.rs"
+test = false
+doc = false
+bench = false

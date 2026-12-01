@@ -7,8 +7,12 @@
 //!
 //! Programs are reported one at a time through a callback, so there is no
 //! limit on how many a command has.
+//!
+//! The reader works on bytes. Every character it acts on is ASCII, and in
+//! UTF-8 the bytes of other characters are never ASCII, so words come out
+//! whole. Like `/bin/sh`, it splits words only at ASCII whitespace.
 
-use crate::sink::{Buf, Sink};
+use crate::sink::Buf;
 
 /// Longest single word, in bytes.
 pub const MAX_WORD: usize = crate::path::MAX_PATH;
@@ -21,52 +25,89 @@ pub struct Summary {
     pub programs: usize,
 }
 
+// Word lists as slice patterns: each compiles to a length check and byte
+// comparisons (no `memcmp`), which keeps this cheap for the Kani model checker.
+
 /// Programs that run another program given as an argument.
-const WRAPPERS: &[&str] = &[
-    "sudo",
-    "doas",
-    "env",
-    "nohup",
-    "time",
-    "command",
-    "exec",
-    "nice",
-    "xargs",
-    "timeout",
-    "caffeinate",
-    "builtin",
-];
-
-const KEYWORDS: &[&str] = &[
-    "if", "then", "else", "elif", "fi", "for", "while", "until", "do", "done", "case", "esac", "!", "{", "}", "in",
-];
-
-fn basename(word: &str) -> &str {
-    let b = word.as_bytes();
-    let mut i = b.len();
-    while i > 0 && b.get(i - 1) != Some(&b'/') {
-        i -= 1;
-    }
-    word.get(i..).unwrap_or(word)
+fn is_wrapper(w: &[u8]) -> bool {
+    matches!(
+        w,
+        [b's', b'u', b'd', b'o']
+            | [b'd', b'o', b'a', b's']
+            | [b'e', b'n', b'v']
+            | [b'n', b'o', b'h', b'u', b'p']
+            | [b't', b'i', b'm', b'e']
+            | [b'c', b'o', b'm', b'm', b'a', b'n', b'd']
+            | [b'e', b'x', b'e', b'c']
+            | [b'n', b'i', b'c', b'e']
+            | [b'x', b'a', b'r', b'g', b's']
+            | [b't', b'i', b'm', b'e', b'o', b'u', b't']
+            | [b'c', b'a', b'f', b'f', b'e', b'i', b'n', b'a', b't', b'e']
+            | [b'b', b'u', b'i', b'l', b't', b'i', b'n']
+    )
 }
 
-fn is_assignment(word: &str) -> bool {
-    let b = word.as_bytes();
-    let mut i = 0;
-    while let Some(&c) = b.get(i) {
-        if c == b'=' {
-            return i > 0;
-        }
-        if !(c.is_ascii_alphanumeric() || c == b'_') {
-            return false;
-        }
-        i += 1;
-    }
-    false
+fn is_keyword(w: &[u8]) -> bool {
+    matches!(
+        w,
+        [b'i', b'f']
+            | [b't', b'h', b'e', b'n']
+            | [b'e', b'l', b's', b'e']
+            | [b'e', b'l', b'i', b'f']
+            | [b'f', b'i']
+            | [b'f', b'o', b'r']
+            | [b'w', b'h', b'i', b'l', b'e']
+            | [b'u', b'n', b't', b'i', b'l']
+            | [b'd', b'o']
+            | [b'd', b'o', b'n', b'e']
+            | [b'c', b'a', b's', b'e']
+            | [b'e', b's', b'a', b'c']
+            | [b'!']
+            | [b'{']
+            | [b'}']
+            | [b'i', b'n']
+    )
 }
 
-fn is_number_like(word: &str) -> bool {
-    word.bytes().all(|c| c.is_ascii_digit() || c == b'.')
+/// Facts about the current word, kept up to date as bytes are added, so that
+/// finishing a word needs no loops.
+#[derive(Clone, Copy)]
+struct WordFacts {
+    /// Where the name after the last `/` starts.
+    name_start: usize,
+    /// `NAME=...`: 0 = still reading NAME, 1 = an assignment, 2 = not one.
+    assign: u8,
+    /// Only digits and dots so far.
+    number_like: bool,
+    /// Only digits so far.
+    all_digits: bool,
+}
+
+impl WordFacts {
+    const EMPTY: WordFacts = WordFacts {
+        name_start: 0,
+        assign: 0,
+        number_like: true,
+        all_digits: true,
+    };
+
+    /// Updates the facts for byte `b`, added at position `at`.
+    fn add(&mut self, b: u8, at: usize) {
+        if b == b'/' {
+            self.name_start = at + 1;
+        }
+        if self.assign == 0 {
+            self.assign = if b == b'=' {
+                if at > 0 { 1 } else { 2 }
+            } else if b.is_ascii_alphanumeric() || b == b'_' {
+                0
+            } else {
+                2
+            };
+        }
+        self.number_like &= b.is_ascii_digit() || b == b'.';
+        self.all_digits &= b.is_ascii_digit();
+    }
 }
 
 /// Per-command state: which word is the program.
@@ -86,7 +127,7 @@ impl Cmd {
     }
 
     /// Handles one finished word. Returns the program name, if this word is one.
-    fn word<'w>(&mut self, w: &'w str) -> Option<&'w str> {
+    fn word<'w>(&mut self, w: &'w [u8], facts: WordFacts) -> Option<&'w [u8]> {
         if self.after_for {
             // `for NAME in ...`: NAME is a variable, the rest are data.
             self.after_for = false;
@@ -94,25 +135,25 @@ impl Cmd {
             return None;
         }
         if !self.want_program {
-            if w == "do" || w == "then" || w == "else" {
+            if matches!(w, [b'd', b'o'] | [b't', b'h', b'e', b'n'] | [b'e', b'l', b's', b'e']) {
                 self.want_program = true;
             }
             return None;
         }
-        if KEYWORDS.contains(&w) {
-            if w == "for" || w == "case" {
+        if is_keyword(w) {
+            if matches!(w, [b'f', b'o', b'r'] | [b'c', b'a', b's', b'e']) {
                 self.after_for = true;
             }
             return None;
         }
-        if is_assignment(w) {
+        if facts.assign == 1 {
             return None;
         }
-        if self.after_wrapper && (w.starts_with('-') || is_number_like(w)) {
+        if self.after_wrapper && (w.first() == Some(&b'-') || facts.number_like) {
             return None;
         }
-        let name = basename(w);
-        let wraps = WRAPPERS.contains(&name);
+        let name = w.get(facts.name_start..).unwrap_or(w);
+        let wraps = is_wrapper(name);
         self.after_wrapper = wraps;
         self.want_program = wraps;
         Some(name)
@@ -121,19 +162,20 @@ impl Cmd {
 
 struct State<'f, const N: usize> {
     word: Buf<N>,
+    facts: WordFacts,
     in_word: bool,
     word_too_long: bool,
     skip_next_word: bool,
     cmd: Cmd,
     out: Summary,
-    f: &'f mut dyn FnMut(&str),
+    f: &'f mut dyn FnMut(&[u8]),
 }
 
 impl<const N: usize> State<'_, N> {
-    fn push(&mut self, c: char) {
+    fn push(&mut self, b: u8) {
         self.in_word = true;
-        let mut tmp = [0u8; 4];
-        if self.word.put(c.encode_utf8(&mut tmp)).is_err() {
+        self.facts.add(b, self.word.len());
+        if self.word.push_byte(b).is_err() {
             self.word_too_long = true;
             self.out.complex = true;
         }
@@ -144,15 +186,20 @@ impl<const N: usize> State<'_, N> {
             if self.skip_next_word {
                 self.skip_next_word = false;
             } else if !self.word_too_long
-                && let Some(p) = self.cmd.word(self.word.as_str())
+                && let Some(p) = self.cmd.word(self.word.as_bytes(), self.facts)
             {
                 self.out.programs += 1;
                 (self.f)(p);
             }
         }
-        self.word.clear();
+        self.clear_word();
         self.in_word = false;
         self.word_too_long = false;
+    }
+
+    fn clear_word(&mut self) {
+        self.word.clear();
+        self.facts = WordFacts::EMPTY;
     }
 
     fn end_command(&mut self) {
@@ -164,13 +211,44 @@ impl<const N: usize> State<'_, N> {
 
 /// Reports each program in `line` to `f`, in order (duplicates included).
 pub fn analyze(line: &str, mut f: impl FnMut(&str)) -> Summary {
-    analyze_n::<MAX_WORD>(line, &mut f)
+    // Program names are whole words of `line`, so they are valid UTF-8.
+    analyze_bytes::<MAX_WORD>(line.as_bytes(), &mut |p| f(core::str::from_utf8(p).unwrap_or("")))
 }
 
-/// Same as [`analyze`] with a word buffer of `N` bytes.
-pub fn analyze_n<const N: usize>(line: &str, f: &mut dyn FnMut(&str)) -> Summary {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum End {
+    Nothing,
+    Word,
+    Command,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    Normal,
+    /// Inside `'...'`.
+    Single,
+    /// Inside `"..."`.
+    Double,
+    /// After `\` inside `"..."`.
+    DoubleEscape,
+    /// After `\` outside quotes.
+    Escape,
+    /// After `#`, until the end of the line.
+    Comment,
+    /// After `<` or `>`: more operator characters, or a file descriptor digit.
+    Redirect,
+}
+
+/// [`analyze`] on bytes with a word buffer of `N` bytes. Program names are
+/// passed as bytes.
+///
+/// One flat state machine that looks at each byte once (no inner loops), so
+/// words end in few places. The behavior is the same as reading with nested
+/// loops, and much cheaper for the Kani model checker.
+pub fn analyze_bytes<const N: usize>(line: &[u8], f: &mut dyn FnMut(&[u8])) -> Summary {
     let mut st = State::<N> {
         word: Buf::new(),
+        facts: WordFacts::EMPTY,
         in_word: false,
         word_too_long: false,
         skip_next_word: false,
@@ -178,88 +256,103 @@ pub fn analyze_n<const N: usize>(line: &str, f: &mut dyn FnMut(&str)) -> Summary
         out: Summary::default(),
         f,
     };
-    let mut chars = line.chars().peekable();
-    while let Some(c) = chars.next() {
-        match c {
-            '\'' => {
-                st.in_word = true;
-                let mut closed = false;
-                for q in chars.by_ref() {
-                    if q == '\'' {
-                        closed = true;
-                        break;
-                    }
-                    st.push(q);
-                }
-                if !closed {
-                    st.out.complex = true;
-                }
-            }
-            '"' => {
-                st.in_word = true;
-                let mut closed = false;
-                while let Some(q) = chars.next() {
-                    match q {
-                        '"' => {
-                            closed = true;
-                            break;
-                        }
-                        '\\' => {
-                            if let Some(n) = chars.next() {
-                                st.push(n);
-                            }
-                        }
-                        '`' => st.out.complex = true,
-                        '$' if chars.peek() == Some(&'(') => st.out.complex = true,
-                        q => st.push(q),
-                    }
-                }
-                if !closed {
-                    st.out.complex = true;
+    let mut mode = Mode::Normal;
+    let mut i = 0usize;
+    while let Some(c) = line.get(i).copied() {
+        let next = line.get(i + 1).copied();
+        // Most bytes are used up here; `Redirect` may hand a byte on to `Normal`.
+        let mut again = false;
+        // Ending a word or command happens in one place below, so the
+        // verifier sees one copy of that code per byte.
+        let mut end = End::Nothing;
+        match mode {
+            Mode::Single => {
+                if c == b'\'' {
+                    mode = Mode::Normal;
+                } else {
+                    st.push(c);
                 }
             }
-            '\\' => {
-                st.in_word = true;
-                match chars.next() {
-                    Some('\n') | None => {}
-                    Some(n) => st.push(n),
+            Mode::Double => match c {
+                b'"' => mode = Mode::Normal,
+                b'\\' => mode = Mode::DoubleEscape,
+                b'`' => st.out.complex = true,
+                b'$' if next == Some(b'(') => st.out.complex = true,
+                _ => st.push(c),
+            },
+            Mode::DoubleEscape => {
+                st.push(c);
+                mode = Mode::Double;
+            }
+            Mode::Escape => {
+                if c != b'\n' {
+                    st.push(c);
+                }
+                mode = Mode::Normal;
+            }
+            Mode::Comment => {
+                if c == b'\n' {
+                    end = End::Command;
+                    mode = Mode::Normal;
                 }
             }
-            '`' => st.out.complex = true,
-            '$' if chars.peek() == Some(&'(') => st.out.complex = true,
-            '<' | '>' => {
-                if chars.peek() == Some(&'(') {
-                    st.out.complex = true;
-                }
-                // `2>&1` style: digits before the operator are part of it.
-                if st.in_word && st.word.as_str().bytes().all(|d| d.is_ascii_digit()) {
-                    st.word.clear();
-                    st.in_word = false;
-                }
-                st.end_word();
-                while let Some('<' | '>' | '&' | '|') = chars.peek() {
-                    chars.next();
-                }
+            Mode::Redirect => match c {
+                b'<' | b'>' | b'&' | b'|' => {}
                 // `>&2`: a file descriptor, not a path.
-                if chars.peek().is_some_and(|d| d.is_ascii_digit()) {
-                    chars.next();
-                    continue;
+                b'0'..=b'9' => mode = Mode::Normal,
+                _ => {
+                    st.skip_next_word = true;
+                    mode = Mode::Normal;
+                    again = true;
                 }
-                st.skip_next_word = true;
-            }
-            ';' | '&' | '|' | '\n' | '(' | ')' => st.end_command(),
-            '#' if !st.in_word => {
-                // Comment until end of line.
-                for n in chars.by_ref() {
-                    if n == '\n' {
-                        break;
+            },
+            Mode::Normal => match c {
+                b'\'' => {
+                    st.in_word = true;
+                    mode = Mode::Single;
+                }
+                b'"' => {
+                    st.in_word = true;
+                    mode = Mode::Double;
+                }
+                b'\\' => {
+                    st.in_word = true;
+                    mode = Mode::Escape;
+                }
+                b'`' => st.out.complex = true,
+                b'$' if next == Some(b'(') => st.out.complex = true,
+                b'<' | b'>' => {
+                    if next == Some(b'(') {
+                        st.out.complex = true;
                     }
+                    // `2>&1` style: digits before the operator are part of it.
+                    if st.in_word && st.facts.all_digits {
+                        st.clear_word();
+                        st.in_word = false;
+                    }
+                    end = End::Word;
+                    mode = Mode::Redirect;
                 }
-                st.end_command();
-            }
-            c if c.is_whitespace() => st.end_word(),
-            c => st.push(c),
+                b';' | b'&' | b'|' | b'\n' | b'(' | b')' => end = End::Command,
+                b'#' if !st.in_word => mode = Mode::Comment,
+                b' ' | b'\t' | b'\r' | 0x0B | 0x0C => end = End::Word,
+                _ => st.push(c),
+            },
         }
+        match end {
+            End::Nothing => {}
+            End::Word => st.end_word(),
+            End::Command => st.end_command(),
+        }
+        if !again {
+            i += 1;
+        }
+    }
+    match mode {
+        Mode::Single | Mode::Double | Mode::DoubleEscape => st.out.complex = true,
+        // At the end of input after `<` or `>`, a following word would be a path.
+        Mode::Redirect => st.skip_next_word = true,
+        Mode::Normal | Mode::Escape | Mode::Comment => {}
     }
     st.end_command();
     st.out
@@ -335,7 +428,7 @@ mod tests {
         let line = "true; ".repeat(1000);
         assert_eq!(analyze(&line, |_| {}).programs, 1000);
         let mut seen = 0;
-        let s = analyze_n::<4>("abcdef; ls", &mut |_| seen += 1);
+        let s = analyze_bytes::<4>(b"abcdef; ls", &mut |_| seen += 1);
         assert!(s.complex);
         assert_eq!(seen, 1);
     }
@@ -345,14 +438,16 @@ mod tests {
 mod proofs {
     use super::*;
 
+    /// No panic on any 4 bytes (not only valid UTF-8: the byte reader accepts
+    /// any input), and the count matches the callbacks. A word of 4 input
+    /// bytes is at most 4 bytes long, so a 4-byte word buffer never fills and
+    /// behaves like the full one.
     #[kani::proof]
-    #[kani::unwind(6)]
+    #[kani::unwind(10)]
     fn analyze_never_panics() {
         let bytes: [u8; 4] = kani::any();
-        if let Ok(s) = core::str::from_utf8(&bytes) {
-            let mut n = 0usize;
-            let sum = analyze_n::<8>(s, &mut |_| n += 1);
-            assert!(sum.programs == n && n <= 4);
-        }
+        let mut n = 0usize;
+        let sum = analyze_bytes::<4>(&bytes, &mut |_| n += 1);
+        assert!(sum.programs == n && n <= 4);
     }
 }

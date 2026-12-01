@@ -17,6 +17,11 @@ pub struct PathBuf<const N: usize = MAX_PATH> {
 }
 
 impl<const N: usize> PathBuf<N> {
+    /// The path's bytes (valid UTF-8: only whole segments of a `&str` are copied in).
+    pub fn as_bytes(&self) -> &[u8] {
+        self.bytes.get(self.start..).unwrap_or(b"/")
+    }
+
     pub fn as_str(&self) -> &str {
         self.bytes
             .get(self.start..)
@@ -35,73 +40,62 @@ impl<const N: usize> PathBuf<N> {
     }
 }
 
-/// Walks the `/`-separated segments of `s` from the last to the first.
-struct RevSegments<'a> {
-    s: &'a str,
-    end: usize,
-    done: bool,
-}
-
-impl<'a> RevSegments<'a> {
-    fn new(s: &'a str) -> Self {
-        RevSegments {
-            s,
-            end: s.len(),
-            done: false,
-        }
-    }
-}
-
-impl<'a> Iterator for RevSegments<'a> {
-    type Item = &'a str;
-
-    fn next(&mut self) -> Option<&'a str> {
-        if self.done {
-            return None;
-        }
-        let b = self.s.as_bytes();
-        let mut i = self.end;
-        while i > 0 && b.get(i - 1) != Some(&b'/') {
-            i -= 1;
-        }
-        let seg = self.s.get(i..self.end).unwrap_or("");
-        if i == 0 {
-            self.done = true;
-        } else {
-            self.end = i - 1;
-        }
-        Some(seg)
-    }
-}
-
 /// Joins `p` onto `base` (unless `p` is absolute) and removes `.`, `..` and
 /// repeated slashes. The result is always absolute. `..` never goes above `/`.
 ///
 /// Segments are read backwards: each `..` skips the next real segment, so
 /// no list of segments is needed.
 pub fn normalize<const N: usize>(base: &str, p: &str) -> Result<PathBuf<N>, TooLong> {
+    normalize_bytes(base.as_bytes(), p.as_bytes())
+}
+
+/// [`normalize`] on bytes. Splitting happens only at `/` (ASCII), so for UTF-8
+/// input the result is UTF-8 too.
+///
+/// One plain loop with integer positions (no iterator adapters): the same
+/// rules, and much cheaper for the Kani model checker.
+pub fn normalize_bytes<const N: usize>(base: &[u8], p: &[u8]) -> Result<PathBuf<N>, TooLong> {
     let mut out = PathBuf {
         bytes: [0; N],
         start: N,
     };
-    let relative = p.as_bytes().first() != Some(&b'/');
-    let base_segments = RevSegments::new(if relative { base } else { "" });
     let mut skip = 0usize;
-    for seg in RevSegments::new(p).chain(base_segments) {
-        match seg.as_bytes() {
-            b"" | b"." => {}
-            b".." => skip = skip.saturating_add(1),
-            _ if skip > 0 => skip -= 1,
-            bytes => {
-                out.prepend(bytes)?;
-                out.prepend(b"/")?;
-            }
-        }
+    walk_back(p, &mut skip, &mut out)?;
+    if p.first() != Some(&b'/') {
+        walk_back(base, &mut skip, &mut out)?;
     }
     if out.start == N {
         out.prepend(b"/")?;
     }
     Ok(out)
+}
+
+/// Reads the segments of `src` from the last to the first and prepends the
+/// ones that remain after `.` and `..` (`skip` counts pending `..`).
+fn walk_back<const N: usize>(src: &[u8], skip: &mut usize, out: &mut PathBuf<N>) -> Result<(), TooLong> {
+    let mut end = src.len();
+    loop {
+        let mut i = end;
+        while i > 0 && src.get(i - 1) != Some(&b'/') {
+            i -= 1;
+        }
+        let len = end - i;
+        let dot_at = |k: usize| src.get(k) == Some(&b'.');
+        if len == 0 || (len == 1 && dot_at(i)) {
+            // Empty segment or `.`: nothing.
+        } else if len == 2 && dot_at(i) && dot_at(i + 1) {
+            *skip = skip.saturating_add(1);
+        } else if *skip > 0 {
+            *skip -= 1;
+        } else {
+            out.prepend(src.get(i..end).unwrap_or(&[]))?;
+            out.prepend(b"/")?;
+        }
+        if i == 0 {
+            return Ok(());
+        }
+        end = i - 1;
+    }
 }
 
 /// True when `prefix` is the start of `bytes`.
@@ -120,10 +114,15 @@ fn starts_with_bytes(bytes: &[u8], prefix: &[u8]) -> bool {
 /// True when normalized `path` is `root` or inside it. False when either is
 /// longer than `N` bytes, so an over-long path is never trusted.
 pub fn is_within_n<const N: usize>(root: &str, path: &str) -> bool {
-    let (Ok(root), Ok(path)) = (normalize::<N>("/", root), normalize::<N>("/", path)) else {
+    is_within_bytes::<N>(root.as_bytes(), path.as_bytes())
+}
+
+/// [`is_within_n`] on bytes.
+pub fn is_within_bytes<const N: usize>(root: &[u8], path: &[u8]) -> bool {
+    let (Ok(root), Ok(path)) = (normalize_bytes::<N>(b"/", root), normalize_bytes::<N>(b"/", path)) else {
         return false;
     };
-    let (r, p) = (root.as_str().as_bytes(), path.as_str().as_bytes());
+    let (r, p) = (root.as_bytes(), path.as_bytes());
     if r == b"/" {
         return true;
     }
@@ -225,41 +224,402 @@ mod tests {
 mod proofs {
     use super::*;
 
-    /// Paths built from a small alphabet: '/', '.', 'a'.
-    fn small_path(buf: &mut [u8; 4]) -> &str {
-        let n: usize = kani::any_where(|n| *n <= 4);
-        for slot in buf.iter_mut() {
-            let c: u8 = kani::any_where(|c| *c < 3);
-            *slot = match c {
-                0 => b'/',
-                1 => b'.',
-                _ => b'a',
-            };
+    /// True when `b` has an empty, `.` or `..` segment between slashes (after the first `/`).
+    fn has_bad_segment(b: &[u8]) -> bool {
+        let mut seg = 0usize;
+        let mut dots = 0usize;
+        for &c in b.iter().skip(1).chain(core::iter::once(&b'/')) {
+            if c == b'/' {
+                if seg == 0 || (seg == dots && dots <= 2) {
+                    return b.len() > 1;
+                }
+                seg = 0;
+                dots = 0;
+            } else {
+                seg += 1;
+                if c == b'.' {
+                    dots += 1;
+                }
+            }
         }
-        core::str::from_utf8(buf.get(..n).unwrap_or(&[])).unwrap_or("")
+        false
     }
 
-    #[kani::proof]
-    #[kani::unwind(12)]
-    fn normalize_is_absolute_and_clean() {
-        let mut buf = [0u8; 4];
-        let p = small_path(&mut buf);
+    fn contains_pair(b: &[u8], x: u8, y: u8) -> bool {
+        b.windows(2).any(|w| w.first() == Some(&x) && w.get(1) == Some(&y))
+    }
+
+    /// Normalized paths are absolute and clean.
+    fn check_clean(p: &str) {
         let Ok(out) = normalize::<16>("/r", p) else { return };
-        let n = out.as_str();
-        assert!(n.starts_with('/'));
-        assert!(!n.contains("//"));
-        assert!(!RevSegments::new(n).any(|s| s == "." || s == ".."));
+        let n = out.as_bytes();
+        assert!(n.first() == Some(&b'/'));
+        assert!(!contains_pair(n, b'/', b'/'));
+        assert!(!has_bad_segment(n));
+    }
+
+    /// A relative path without ".." stays inside the base.
+    fn check_inside(p: &str) {
+        let Ok(joined) = normalize::<16>("/a", p) else { return };
+        let pb = p.as_bytes();
+        if pb.first() != Some(&b'/') && !contains_pair(pb, b'.', b'.') {
+            assert!(is_within_bytes::<16>(b"/a", joined.as_bytes()));
+        }
+    }
+
+    // The inputs are every path of length 0 to 4 over '/', '.', 'a' (121 paths).
+    // Each property is split into 11 harnesses of 11 concrete paths: together
+    // they check every one of the 121 paths, and each harness stays fast.
+
+    #[kani::proof]
+    #[kani::unwind(20)]
+    fn normalize_is_absolute_and_clean_part_00() {
+        check_clean("");
+        check_clean("/");
+        check_clean(".");
+        check_clean("a");
+        check_clean("//");
+        check_clean("/.");
+        check_clean("/a");
+        check_clean("./");
+        check_clean("..");
+        check_clean(".a");
+        check_clean("a/");
     }
 
     #[kani::proof]
-    #[kani::unwind(12)]
-    fn dotdot_cannot_escape_root() {
-        let mut buf = [0u8; 4];
-        let p = small_path(&mut buf);
-        let Ok(joined) = normalize::<16>("/a", p) else { return };
-        // A relative path without ".." stays inside the base.
-        if !p.starts_with('/') && !p.contains("..") {
-            assert!(is_within_n::<16>("/a", joined.as_str()));
-        }
+    #[kani::unwind(20)]
+    fn normalize_is_absolute_and_clean_part_01() {
+        check_clean("a.");
+        check_clean("aa");
+        check_clean("///");
+        check_clean("//.");
+        check_clean("//a");
+        check_clean("/./");
+        check_clean("/..");
+        check_clean("/.a");
+        check_clean("/a/");
+        check_clean("/a.");
+        check_clean("/aa");
+    }
+
+    #[kani::proof]
+    #[kani::unwind(20)]
+    fn normalize_is_absolute_and_clean_part_02() {
+        check_clean(".//");
+        check_clean("./.");
+        check_clean("./a");
+        check_clean("../");
+        check_clean("...");
+        check_clean("..a");
+        check_clean(".a/");
+        check_clean(".a.");
+        check_clean(".aa");
+        check_clean("a//");
+        check_clean("a/.");
+    }
+
+    #[kani::proof]
+    #[kani::unwind(20)]
+    fn normalize_is_absolute_and_clean_part_03() {
+        check_clean("a/a");
+        check_clean("a./");
+        check_clean("a..");
+        check_clean("a.a");
+        check_clean("aa/");
+        check_clean("aa.");
+        check_clean("aaa");
+        check_clean("////");
+        check_clean("///.");
+        check_clean("///a");
+        check_clean("//./");
+    }
+
+    #[kani::proof]
+    #[kani::unwind(20)]
+    fn normalize_is_absolute_and_clean_part_04() {
+        check_clean("//..");
+        check_clean("//.a");
+        check_clean("//a/");
+        check_clean("//a.");
+        check_clean("//aa");
+        check_clean("/.//");
+        check_clean("/./.");
+        check_clean("/./a");
+        check_clean("/../");
+        check_clean("/...");
+        check_clean("/..a");
+    }
+
+    #[kani::proof]
+    #[kani::unwind(20)]
+    fn normalize_is_absolute_and_clean_part_05() {
+        check_clean("/.a/");
+        check_clean("/.a.");
+        check_clean("/.aa");
+        check_clean("/a//");
+        check_clean("/a/.");
+        check_clean("/a/a");
+        check_clean("/a./");
+        check_clean("/a..");
+        check_clean("/a.a");
+        check_clean("/aa/");
+        check_clean("/aa.");
+    }
+
+    #[kani::proof]
+    #[kani::unwind(20)]
+    fn normalize_is_absolute_and_clean_part_06() {
+        check_clean("/aaa");
+        check_clean(".///");
+        check_clean(".//.");
+        check_clean(".//a");
+        check_clean("././");
+        check_clean("./..");
+        check_clean("./.a");
+        check_clean("./a/");
+        check_clean("./a.");
+        check_clean("./aa");
+        check_clean("..//");
+    }
+
+    #[kani::proof]
+    #[kani::unwind(20)]
+    fn normalize_is_absolute_and_clean_part_07() {
+        check_clean("../.");
+        check_clean("../a");
+        check_clean(".../");
+        check_clean("....");
+        check_clean("...a");
+        check_clean("..a/");
+        check_clean("..a.");
+        check_clean("..aa");
+        check_clean(".a//");
+        check_clean(".a/.");
+        check_clean(".a/a");
+    }
+
+    #[kani::proof]
+    #[kani::unwind(20)]
+    fn normalize_is_absolute_and_clean_part_08() {
+        check_clean(".a./");
+        check_clean(".a..");
+        check_clean(".a.a");
+        check_clean(".aa/");
+        check_clean(".aa.");
+        check_clean(".aaa");
+        check_clean("a///");
+        check_clean("a//.");
+        check_clean("a//a");
+        check_clean("a/./");
+        check_clean("a/..");
+    }
+
+    #[kani::proof]
+    #[kani::unwind(20)]
+    fn normalize_is_absolute_and_clean_part_09() {
+        check_clean("a/.a");
+        check_clean("a/a/");
+        check_clean("a/a.");
+        check_clean("a/aa");
+        check_clean("a.//");
+        check_clean("a./.");
+        check_clean("a./a");
+        check_clean("a../");
+        check_clean("a...");
+        check_clean("a..a");
+        check_clean("a.a/");
+    }
+
+    #[kani::proof]
+    #[kani::unwind(20)]
+    fn normalize_is_absolute_and_clean_part_10() {
+        check_clean("a.a.");
+        check_clean("a.aa");
+        check_clean("aa//");
+        check_clean("aa/.");
+        check_clean("aa/a");
+        check_clean("aa./");
+        check_clean("aa..");
+        check_clean("aa.a");
+        check_clean("aaa/");
+        check_clean("aaa.");
+        check_clean("aaaa");
+    }
+
+    #[kani::proof]
+    #[kani::unwind(20)]
+    fn dotdot_cannot_escape_root_part_00() {
+        check_inside("");
+        check_inside("/");
+        check_inside(".");
+        check_inside("a");
+        check_inside("//");
+        check_inside("/.");
+        check_inside("/a");
+        check_inside("./");
+        check_inside("..");
+        check_inside(".a");
+        check_inside("a/");
+    }
+
+    #[kani::proof]
+    #[kani::unwind(20)]
+    fn dotdot_cannot_escape_root_part_01() {
+        check_inside("a.");
+        check_inside("aa");
+        check_inside("///");
+        check_inside("//.");
+        check_inside("//a");
+        check_inside("/./");
+        check_inside("/..");
+        check_inside("/.a");
+        check_inside("/a/");
+        check_inside("/a.");
+        check_inside("/aa");
+    }
+
+    #[kani::proof]
+    #[kani::unwind(20)]
+    fn dotdot_cannot_escape_root_part_02() {
+        check_inside(".//");
+        check_inside("./.");
+        check_inside("./a");
+        check_inside("../");
+        check_inside("...");
+        check_inside("..a");
+        check_inside(".a/");
+        check_inside(".a.");
+        check_inside(".aa");
+        check_inside("a//");
+        check_inside("a/.");
+    }
+
+    #[kani::proof]
+    #[kani::unwind(20)]
+    fn dotdot_cannot_escape_root_part_03() {
+        check_inside("a/a");
+        check_inside("a./");
+        check_inside("a..");
+        check_inside("a.a");
+        check_inside("aa/");
+        check_inside("aa.");
+        check_inside("aaa");
+        check_inside("////");
+        check_inside("///.");
+        check_inside("///a");
+        check_inside("//./");
+    }
+
+    #[kani::proof]
+    #[kani::unwind(20)]
+    fn dotdot_cannot_escape_root_part_04() {
+        check_inside("//..");
+        check_inside("//.a");
+        check_inside("//a/");
+        check_inside("//a.");
+        check_inside("//aa");
+        check_inside("/.//");
+        check_inside("/./.");
+        check_inside("/./a");
+        check_inside("/../");
+        check_inside("/...");
+        check_inside("/..a");
+    }
+
+    #[kani::proof]
+    #[kani::unwind(20)]
+    fn dotdot_cannot_escape_root_part_05() {
+        check_inside("/.a/");
+        check_inside("/.a.");
+        check_inside("/.aa");
+        check_inside("/a//");
+        check_inside("/a/.");
+        check_inside("/a/a");
+        check_inside("/a./");
+        check_inside("/a..");
+        check_inside("/a.a");
+        check_inside("/aa/");
+        check_inside("/aa.");
+    }
+
+    #[kani::proof]
+    #[kani::unwind(20)]
+    fn dotdot_cannot_escape_root_part_06() {
+        check_inside("/aaa");
+        check_inside(".///");
+        check_inside(".//.");
+        check_inside(".//a");
+        check_inside("././");
+        check_inside("./..");
+        check_inside("./.a");
+        check_inside("./a/");
+        check_inside("./a.");
+        check_inside("./aa");
+        check_inside("..//");
+    }
+
+    #[kani::proof]
+    #[kani::unwind(20)]
+    fn dotdot_cannot_escape_root_part_07() {
+        check_inside("../.");
+        check_inside("../a");
+        check_inside(".../");
+        check_inside("....");
+        check_inside("...a");
+        check_inside("..a/");
+        check_inside("..a.");
+        check_inside("..aa");
+        check_inside(".a//");
+        check_inside(".a/.");
+        check_inside(".a/a");
+    }
+
+    #[kani::proof]
+    #[kani::unwind(20)]
+    fn dotdot_cannot_escape_root_part_08() {
+        check_inside(".a./");
+        check_inside(".a..");
+        check_inside(".a.a");
+        check_inside(".aa/");
+        check_inside(".aa.");
+        check_inside(".aaa");
+        check_inside("a///");
+        check_inside("a//.");
+        check_inside("a//a");
+        check_inside("a/./");
+        check_inside("a/..");
+    }
+
+    #[kani::proof]
+    #[kani::unwind(20)]
+    fn dotdot_cannot_escape_root_part_09() {
+        check_inside("a/.a");
+        check_inside("a/a/");
+        check_inside("a/a.");
+        check_inside("a/aa");
+        check_inside("a.//");
+        check_inside("a./.");
+        check_inside("a./a");
+        check_inside("a../");
+        check_inside("a...");
+        check_inside("a..a");
+        check_inside("a.a/");
+    }
+
+    #[kani::proof]
+    #[kani::unwind(20)]
+    fn dotdot_cannot_escape_root_part_10() {
+        check_inside("a.a.");
+        check_inside("a.aa");
+        check_inside("aa//");
+        check_inside("aa/.");
+        check_inside("aa/a");
+        check_inside("aa./");
+        check_inside("aa..");
+        check_inside("aa.a");
+        check_inside("aaa/");
+        check_inside("aaa.");
+        check_inside("aaaa");
     }
 }

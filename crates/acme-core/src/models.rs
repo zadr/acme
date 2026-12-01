@@ -593,13 +593,23 @@ mod proofs {
         }
     }
 
+    /// Every quota status name survives the JSON writer and reader. The status
+    /// has five values; each is checked in turn (the same inputs as one
+    /// symbolic choice, and much cheaper for the solver).
     #[kani::proof]
-    #[kani::unwind(20)]
+    #[kani::unwind(48)]
     fn status_names_round_trip() {
-        let s = any_status();
-        let mut b = Buf::<32>::new();
-        assert!(json::put_str(&mut b, s.name()).is_ok());
-        let v = json::parse(b.as_str());
-        assert!(v.is_ok_and(|v| QuotaStatus::parse(v.as_str()) == s));
+        for s in [
+            QuotaStatus::Unlimited,
+            QuotaStatus::BelowLimit,
+            QuotaStatus::ApproachingLimit,
+            QuotaStatus::LimitReached,
+            QuotaStatus::Unknown,
+        ] {
+            let mut b = Buf::<32>::new();
+            assert!(json::put_str(&mut b, s.name()).is_ok());
+            let v = json::parse_bytes(b.as_bytes());
+            assert!(v.is_ok_and(|v| QuotaStatus::parse(v.as_str()) == s));
+        }
     }
 }

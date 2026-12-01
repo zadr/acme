@@ -38,10 +38,33 @@ pub enum Kind {
     Object,
 }
 
-/// A validated JSON value inside some input text.
+/// The input of a parse: its bytes, and the same text as `&str` when the
+/// caller passed a `&str` (then no UTF-8 check is needed to get text back).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Src<'a> {
+    bytes: &'a [u8],
+    text: Option<&'a str>,
+}
+
+impl<'a> Src<'a> {
+    fn bytes(&self, a: usize, b: usize) -> &'a [u8] {
+        self.bytes.get(a..b).unwrap_or(&[])
+    }
+
+    /// Text of `a..b`. Both ends are at ASCII bytes of valid input, so this
+    /// never fails for ranges the parser hands out.
+    fn text(&self, a: usize, b: usize) -> &'a str {
+        match self.text {
+            Some(t) => t.get(a..b).unwrap_or(""),
+            None => core::str::from_utf8(self.bytes(a, b)).unwrap_or(""),
+        }
+    }
+}
+
+/// A validated JSON value inside some input.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Val<'a> {
-    src: &'a str,
+    src: Src<'a>,
     start: usize,
     end: usize,
     kind: Kind,
@@ -50,18 +73,29 @@ pub struct Val<'a> {
 /// A JSON string, still escaped. Compare and decode without allocating.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct JStr<'a> {
+    src: Src<'a>,
     /// The text between the quotes.
-    raw: &'a str,
+    start: usize,
+    end: usize,
 }
 
 /// Checks `src` and returns its top-level value.
 pub fn parse(src: &str) -> Result<Val<'_>, Error> {
-    let mut p = Parser {
-        s: src.as_bytes(),
-        i: 0,
-    };
+    parse_src(Src {
+        bytes: src.as_bytes(),
+        text: Some(src),
+    })
+}
+
+/// Checks `src` (including that strings are valid UTF-8) and returns its top-level value.
+pub fn parse_bytes(src: &[u8]) -> Result<Val<'_>, Error> {
+    parse_src(Src { bytes: src, text: None })
+}
+
+fn parse_src(src: Src<'_>) -> Result<Val<'_>, Error> {
+    let mut p = Parser { s: src.bytes, i: 0 };
     p.ws();
-    let (start, kind) = (p.i, p.value(0)?);
+    let (start, kind) = (p.i, p.value()?);
     let end = p.i;
     p.ws();
     if p.i != p.s.len() {
@@ -84,192 +118,337 @@ impl Parser<'_> {
         self.s.get(self.i).copied()
     }
 
-    fn next(&mut self) -> Result<u8, Error> {
-        let b = self.peek().ok_or(self.err(ErrorKind::UnexpectedEnd))?;
-        self.i += 1;
-        Ok(b)
-    }
-
     fn ws(&mut self) {
         while let Some(b' ' | b'\t' | b'\n' | b'\r') = self.peek() {
             self.i += 1;
         }
     }
 
-    fn expect(&mut self, b: u8) -> Result<(), Error> {
-        let at = self.i;
-        match self.next()? {
-            x if x == b => Ok(()),
-            _ => Err(Error {
-                kind: ErrorKind::UnexpectedByte,
-                offset: at,
-            }),
+    /// Checks one JSON value (with everything nested in it) and returns its kind.
+    ///
+    /// One flat state machine that looks at one byte per step, with an
+    /// explicit stack: bit `d` of `objects` is set when the open container at
+    /// depth `d` is an object. No recursion and no inner loops, which keeps
+    /// it cheap for the Kani model checker. The results (including error
+    /// kinds and offsets) are the same as a recursive-descent parser's; the
+    /// `json_equiv` fuzz target checks this against one.
+    fn value(&mut self) -> Result<Kind, Error> {
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        enum State {
+            /// A value starts here (after optional whitespace).
+            Value,
+            /// Just after `[`: a value or `]`.
+            ArrayFirst,
+            /// Just after `{`: a key or `}`.
+            ObjectFirst,
+            /// A key starts here.
+            Key,
+            /// After a key: `:`.
+            Colon,
+            /// After a value inside a container: `,` or the closing bracket.
+            AfterValue,
+            /// Inside `null`, `true` or `false`.
+            Literal,
+            /// Inside a string.
+            Str,
+            /// After `\` in a string.
+            Escape,
+            /// Reading the 4 hex digits of `\u`.
+            Hex,
+            /// After a high surrogate: `\` must follow.
+            SurrogateSlash,
+            /// After a high surrogate and `\`: `u` must follow.
+            SurrogateU,
+            /// Reading continuation bytes of a UTF-8 character.
+            Utf8,
+            /// After `-` in a number.
+            NumSign,
+            /// Integer digits.
+            NumInt,
+            /// After `.`: a digit must follow.
+            NumFracFirst,
+            NumFrac,
+            /// After `e`: a sign or digit must follow.
+            NumExpSign,
+            /// After the exponent sign: a digit must follow.
+            NumExpFirst,
+            NumExp,
         }
-    }
-
-    fn literal(&mut self, word: &[u8], k: Kind) -> Result<Kind, Error> {
-        for &w in word {
-            self.expect(w)?;
-        }
-        Ok(k)
-    }
-
-    fn value(&mut self, depth: usize) -> Result<Kind, Error> {
-        if depth >= MAX_DEPTH {
-            return Err(self.err(ErrorKind::TooDeep));
-        }
-        match self.peek() {
-            None => Err(self.err(ErrorKind::UnexpectedEnd)),
-            Some(b'n') => self.literal(b"null", Kind::Null),
-            Some(b't') => self.literal(b"true", Kind::Bool),
-            Some(b'f') => self.literal(b"false", Kind::Bool),
-            Some(b'"') => self.string().map(|_| Kind::String),
-            Some(b'[') => self.array(depth),
-            Some(b'{') => self.object(depth),
-            Some(b'-' | b'0'..=b'9') => self.number(),
-            Some(_) => Err(self.err(ErrorKind::UnexpectedByte)),
-        }
-    }
-
-    fn array(&mut self, depth: usize) -> Result<Kind, Error> {
-        self.i += 1;
-        self.ws();
-        if self.peek() == Some(b']') {
-            self.i += 1;
-            return Ok(Kind::Array);
-        }
-        loop {
-            self.ws();
-            self.value(depth + 1)?;
-            self.ws();
+        const WORDS: [&[u8]; 3] = [b"null", b"true", b"false"];
+        let mut objects: u64 = 0;
+        let mut depth: usize = 0;
+        let mut state = State::Value;
+        // Literal: which word, how many bytes matched, its kind.
+        let (mut word, mut matched, mut word_kind) = (0usize, 0usize, Kind::Null);
+        // String: whether it is an object key.
+        let mut key = false;
+        // `\u` escape: digits left, value so far, whether this is the low half.
+        let (mut hex_left, mut hex_v, mut hex_low) = (0u8, 0u32, false);
+        // UTF-8: where the character starts, bytes left, range of the next byte.
+        let (mut lead_at, mut utf_left, mut utf_lo, mut utf_hi) = (0usize, 0u8, 0u8, 0u8);
+        // Number: where the integer part starts, whether it starts with `0`, digits.
+        let (mut int_start, mut int_zero, mut int_n) = (0usize, false, 0usize);
+        // A fixed number of steps; once `out` is set the rest do nothing. A
+        // loop that exits on a data-dependent condition (or returns early)
+        // makes every later step's path condition larger for the verifier.
+        // Each step either reads a byte or is followed by one that does (or
+        // ends), so `2 * remaining + 2` steps are enough.
+        let steps = 2 * self.s.len().saturating_sub(self.i) + 3;
+        let mut out: Option<Result<Kind, Error>> = None;
+        for _ in 0..steps {
+            if out.is_some() {
+                continue;
+            }
             let at = self.i;
-            match self.next()? {
-                b',' => {}
-                b']' => return Ok(Kind::Array),
-                _ => {
-                    return Err(Error {
-                        kind: ErrorKind::UnexpectedByte,
-                        offset: at,
-                    });
+            let c = self.peek();
+            let ws = matches!(c, Some(b' ' | b'\t' | b'\n' | b'\r'));
+            let digit = matches!(c, Some(b'0'..=b'9'));
+            let mut consume = true;
+            // A finished scalar or a container that just closed.
+            let mut done: Option<Kind> = None;
+            let mut closed = false;
+            let mut fail: Option<(ErrorKind, usize)> = None;
+            match state {
+                State::Value if ws => {}
+                State::Value if depth >= MAX_DEPTH => fail = Some((ErrorKind::TooDeep, at)),
+                State::Value => match c {
+                    None => fail = Some((ErrorKind::UnexpectedEnd, at)),
+                    Some(b @ (b'n' | b't' | b'f')) => {
+                        (word, word_kind) = match b {
+                            b'n' => (0, Kind::Null),
+                            b't' => (1, Kind::Bool),
+                            _ => (2, Kind::Bool),
+                        };
+                        matched = 1;
+                        state = State::Literal;
+                    }
+                    Some(b'"') => {
+                        key = false;
+                        state = State::Str;
+                    }
+                    Some(b'-') => state = State::NumSign,
+                    Some(b'0'..=b'9') => {
+                        (int_start, int_zero, int_n) = (at, c == Some(b'0'), 1);
+                        state = State::NumInt;
+                    }
+                    Some(b'[') => {
+                        objects &= !(1u64 << depth);
+                        depth += 1;
+                        state = State::ArrayFirst;
+                    }
+                    Some(b'{') => {
+                        objects |= 1u64 << depth;
+                        depth += 1;
+                        state = State::ObjectFirst;
+                    }
+                    Some(_) => fail = Some((ErrorKind::UnexpectedByte, at)),
+                },
+                State::ArrayFirst if ws => {}
+                State::ArrayFirst => {
+                    if c == Some(b']') {
+                        closed = true;
+                    } else {
+                        consume = false;
+                        state = State::Value;
+                    }
                 }
-            }
-        }
-    }
-
-    fn object(&mut self, depth: usize) -> Result<Kind, Error> {
-        self.i += 1;
-        self.ws();
-        if self.peek() == Some(b'}') {
-            self.i += 1;
-            return Ok(Kind::Object);
-        }
-        loop {
-            self.ws();
-            match self.peek() {
-                Some(b'"') => self.string()?,
-                Some(_) => return Err(self.err(ErrorKind::UnexpectedByte)),
-                None => return Err(self.err(ErrorKind::UnexpectedEnd)),
-            }
-            self.ws();
-            self.expect(b':')?;
-            self.ws();
-            self.value(depth + 1)?;
-            self.ws();
-            let at = self.i;
-            match self.next()? {
-                b',' => {}
-                b'}' => return Ok(Kind::Object),
-                _ => {
-                    return Err(Error {
-                        kind: ErrorKind::UnexpectedByte,
-                        offset: at,
-                    });
+                State::ObjectFirst if ws => {}
+                State::ObjectFirst => {
+                    if c == Some(b'}') {
+                        closed = true;
+                    } else {
+                        consume = false;
+                        state = State::Key;
+                    }
                 }
-            }
-        }
-    }
-
-    fn hex4(&mut self) -> Result<u32, Error> {
-        let mut v = 0u32;
-        for _ in 0..4 {
-            let d = hex_digit(self.next()?).ok_or(self.err(ErrorKind::InvalidEscape))?;
-            v = (v << 4) | d;
-        }
-        Ok(v)
-    }
-
-    /// Checks a string, including escapes and surrogate pairs.
-    fn string(&mut self) -> Result<(), Error> {
-        self.i += 1;
-        loop {
-            match self.next()? {
-                b'"' => return Ok(()),
-                b'\\' => match self.next()? {
-                    b'"' | b'\\' | b'/' | b'b' | b'f' | b'n' | b'r' | b't' => {}
-                    b'u' => {
-                        let hi = self.hex4()?;
-                        if (0xD800..0xDC00).contains(&hi) {
-                            if self.next()? != b'\\' || self.next()? != b'u' {
-                                return Err(self.err(ErrorKind::InvalidUnicode));
+                State::Key if ws => {}
+                State::Key => match c {
+                    Some(b'"') => {
+                        key = true;
+                        state = State::Str;
+                    }
+                    Some(_) => fail = Some((ErrorKind::UnexpectedByte, at)),
+                    None => fail = Some((ErrorKind::UnexpectedEnd, at)),
+                },
+                State::Colon if ws => {}
+                State::Colon => match c {
+                    Some(b':') => state = State::Value,
+                    Some(_) => fail = Some((ErrorKind::UnexpectedByte, at)),
+                    None => fail = Some((ErrorKind::UnexpectedEnd, at)),
+                },
+                State::AfterValue if ws => {}
+                State::AfterValue => {
+                    let in_object = objects & (1u64 << (depth - 1)) != 0;
+                    match (c, in_object) {
+                        (None, _) => fail = Some((ErrorKind::UnexpectedEnd, at)),
+                        (Some(b','), false) => state = State::Value,
+                        (Some(b','), true) => state = State::Key,
+                        (Some(b']'), false) | (Some(b'}'), true) => closed = true,
+                        _ => fail = Some((ErrorKind::UnexpectedByte, at)),
+                    }
+                }
+                State::Literal => {
+                    let w = WORDS.get(word).copied().unwrap_or(b"");
+                    match c {
+                        None => fail = Some((ErrorKind::UnexpectedEnd, at)),
+                        Some(b) if w.get(matched) == Some(&b) => {
+                            matched += 1;
+                            if matched == w.len() {
+                                done = Some(word_kind);
                             }
-                            let lo = self.hex4()?;
-                            if !(0xDC00..0xE000).contains(&lo) {
-                                return Err(self.err(ErrorKind::InvalidUnicode));
-                            }
-                        } else if (0xDC00..0xE000).contains(&hi) {
-                            return Err(self.err(ErrorKind::InvalidUnicode));
+                        }
+                        Some(_) => fail = Some((ErrorKind::UnexpectedByte, at)),
+                    }
+                }
+                State::Str => match c {
+                    None => fail = Some((ErrorKind::UnexpectedEnd, at)),
+                    Some(b'"') => {
+                        if key {
+                            state = State::Colon;
+                        } else {
+                            done = Some(Kind::String);
                         }
                     }
-                    _ => return Err(self.err(ErrorKind::InvalidEscape)),
+                    Some(b'\\') => state = State::Escape,
+                    Some(0..=0x1F) => fail = Some((ErrorKind::UnexpectedByte, at)),
+                    Some(lead @ 0x80..=0xFF) => {
+                        // RFC 3629: no overlong forms, no surrogates, nothing
+                        // above U+10FFFF.
+                        (utf_left, utf_lo, utf_hi) = match lead {
+                            0xC2..=0xDF => (1, 0x80, 0xBF),
+                            0xE0 => (2, 0xA0, 0xBF),
+                            0xE1..=0xEC | 0xEE..=0xEF => (2, 0x80, 0xBF),
+                            0xED => (2, 0x80, 0x9F),
+                            0xF0 => (3, 0x90, 0xBF),
+                            0xF1..=0xF3 => (3, 0x80, 0xBF),
+                            0xF4 => (3, 0x80, 0x8F),
+                            _ => {
+                                fail = Some((ErrorKind::InvalidUnicode, at));
+                                (0, 0, 0)
+                            }
+                        };
+                        lead_at = at;
+                        state = State::Utf8;
+                    }
+                    Some(_) => {}
                 },
-                0..=0x1F => {
-                    self.i -= 1;
-                    return Err(self.err(ErrorKind::UnexpectedByte));
+                State::Utf8 => match c {
+                    Some(b) if utf_lo <= b && b <= utf_hi => {
+                        (utf_lo, utf_hi) = (0x80, 0xBF);
+                        utf_left -= 1;
+                        if utf_left == 0 {
+                            state = State::Str;
+                        }
+                    }
+                    _ => fail = Some((ErrorKind::InvalidUnicode, lead_at)),
+                },
+                State::Escape => match c {
+                    None => fail = Some((ErrorKind::UnexpectedEnd, at)),
+                    Some(b'"' | b'\\' | b'/' | b'b' | b'f' | b'n' | b'r' | b't') => state = State::Str,
+                    Some(b'u') => {
+                        (hex_left, hex_v, hex_low) = (4, 0, false);
+                        state = State::Hex;
+                    }
+                    Some(_) => fail = Some((ErrorKind::InvalidEscape, at + 1)),
+                },
+                State::Hex => match c.map(hex_digit) {
+                    None => fail = Some((ErrorKind::UnexpectedEnd, at)),
+                    Some(None) => fail = Some((ErrorKind::InvalidEscape, at + 1)),
+                    Some(Some(d)) => {
+                        hex_v = (hex_v << 4) | d;
+                        hex_left -= 1;
+                        let high = (0xD800..0xDC00).contains(&hex_v);
+                        let low = (0xDC00..0xE000).contains(&hex_v);
+                        if hex_left > 0 {
+                            // More digits to come.
+                        } else if !hex_low && high {
+                            state = State::SurrogateSlash;
+                        } else if hex_low != low {
+                            // A lone low surrogate, or no low one after a high one.
+                            fail = Some((ErrorKind::InvalidUnicode, at + 1));
+                        } else {
+                            state = State::Str;
+                        }
+                    }
+                },
+                State::SurrogateSlash => match c {
+                    None => fail = Some((ErrorKind::UnexpectedEnd, at)),
+                    Some(b'\\') => state = State::SurrogateU,
+                    Some(_) => fail = Some((ErrorKind::InvalidUnicode, at + 1)),
+                },
+                State::SurrogateU => match c {
+                    None => fail = Some((ErrorKind::UnexpectedEnd, at)),
+                    Some(b'u') => {
+                        (hex_left, hex_v, hex_low) = (4, 0, true);
+                        state = State::Hex;
+                    }
+                    Some(_) => fail = Some((ErrorKind::InvalidUnicode, at + 1)),
+                },
+                State::NumSign if !digit => fail = Some((ErrorKind::InvalidNumber, at)),
+                State::NumSign => {
+                    (int_start, int_zero, int_n) = (at, c == Some(b'0'), 1);
+                    state = State::NumInt;
                 }
-                _ => {}
+                State::NumInt if digit => int_n += 1,
+                State::NumInt if int_n > 1 && int_zero => fail = Some((ErrorKind::InvalidNumber, int_start)),
+                State::NumInt => match c {
+                    Some(b'.') => state = State::NumFracFirst,
+                    Some(b'e' | b'E') => state = State::NumExpSign,
+                    _ => {
+                        consume = false;
+                        done = Some(Kind::Number);
+                    }
+                },
+                State::NumFracFirst if !digit => fail = Some((ErrorKind::InvalidNumber, at)),
+                State::NumFracFirst => state = State::NumFrac,
+                State::NumFrac if digit => {}
+                State::NumFrac => match c {
+                    Some(b'e' | b'E') => state = State::NumExpSign,
+                    _ => {
+                        consume = false;
+                        done = Some(Kind::Number);
+                    }
+                },
+                State::NumExpSign => match c {
+                    Some(b'+' | b'-') => state = State::NumExpFirst,
+                    _ if digit => state = State::NumExp,
+                    _ => fail = Some((ErrorKind::InvalidNumber, at)),
+                },
+                State::NumExpFirst if !digit => fail = Some((ErrorKind::InvalidNumber, at)),
+                State::NumExpFirst => state = State::NumExp,
+                State::NumExp if digit => {}
+                State::NumExp => {
+                    consume = false;
+                    done = Some(Kind::Number);
+                }
+            }
+            if let Some((kind, offset)) = fail {
+                out = Some(Err(Error { kind, offset }));
+            } else {
+                if consume {
+                    self.i += 1;
+                }
+                if closed {
+                    depth -= 1;
+                    done = Some(if objects & (1u64 << depth) != 0 {
+                        Kind::Object
+                    } else {
+                        Kind::Array
+                    });
+                }
+                if let Some(kind) = done {
+                    if depth == 0 {
+                        out = Some(Ok(kind));
+                    }
+                    state = State::AfterValue;
+                }
             }
         }
-    }
-
-    fn digits(&mut self) -> usize {
-        let start = self.i;
-        while let Some(b'0'..=b'9') = self.peek() {
-            self.i += 1;
-        }
-        self.i - start
-    }
-
-    fn number(&mut self) -> Result<Kind, Error> {
-        if self.peek() == Some(b'-') {
-            self.i += 1;
-        }
-        let int_start = self.i;
-        let n = self.digits();
-        if n == 0 {
-            return Err(self.err(ErrorKind::InvalidNumber));
-        }
-        if n > 1 && self.s.get(int_start) == Some(&b'0') {
-            return Err(Error {
-                kind: ErrorKind::InvalidNumber,
-                offset: int_start,
-            });
-        }
-        if self.peek() == Some(b'.') {
-            self.i += 1;
-            if self.digits() == 0 {
-                return Err(self.err(ErrorKind::InvalidNumber));
-            }
-        }
-        if let Some(b'e' | b'E') = self.peek() {
-            self.i += 1;
-            if let Some(b'+' | b'-') = self.peek() {
-                self.i += 1;
-            }
-            if self.digits() == 0 {
-                return Err(self.err(ErrorKind::InvalidNumber));
-            }
-        }
-        Ok(Kind::Number)
+        // Not reached: `steps` is always enough.
+        out.unwrap_or(Err(Error {
+            kind: ErrorKind::UnexpectedEnd,
+            offset: self.i,
+        }))
     }
 }
 
@@ -283,6 +462,11 @@ fn hex_digit(b: u8) -> Option<u32> {
 }
 
 /// Parses an optional `-` and decimal digits. `None` on anything else or overflow.
+///
+/// Reads digits from the right: value = digit × power + value-so-far, with the
+/// same power table the writer ([`crate::sink::put_i64`]) uses. The result is
+/// the same as the usual multiply-by-ten loop. The order matches how the writer
+/// splits a number, which lets Kani prove the round trip one digit at a time.
 pub fn parse_i64(b: &[u8]) -> Option<i64> {
     let (neg, digits) = match b.first() {
         Some(b'-') => (true, b.get(1..)?),
@@ -291,75 +475,86 @@ pub fn parse_i64(b: &[u8]) -> Option<i64> {
     if digits.is_empty() {
         return None;
     }
-    let mut v: i64 = 0;
-    for &d in digits {
-        if !d.is_ascii_digit() {
+    let powers = &crate::sink::POWERS;
+    let mut mag: u64 = 0;
+    for (j, &c) in digits.iter().rev().enumerate() {
+        if !c.is_ascii_digit() {
             return None;
         }
-        let d = i64::from(d - b'0');
-        v = v.checked_mul(10)?;
-        v = if neg { v.checked_sub(d)? } else { v.checked_add(d)? };
+        let d = u64::from(c - b'0');
+        match powers.len().checked_sub(j + 1).and_then(|k| powers.get(k)) {
+            Some(&p) => mag = d.checked_mul(p)?.checked_add(mag)?,
+            // More than 20 digits: only leading zeros are allowed there.
+            None if d == 0 => {}
+            None => return None,
+        }
     }
-    Some(v)
+    if neg {
+        if mag > 1u64 << 63 {
+            return None;
+        }
+        Some(0i64.wrapping_sub_unsigned(mag))
+    } else {
+        i64::try_from(mag).ok()
+    }
 }
 
 // ---------- navigation over validated input ----------
 
 /// Index just past the value that starts at `i` (after whitespace). Input must be valid.
+///
+/// One loop with no inner loops, which keeps it cheap for the Kani model
+/// checker. Strings, arrays and objects end after their closing quote or
+/// bracket (brackets inside strings do not count); other values end at the
+/// next delimiter.
 fn skip_value(s: &[u8], i: usize) -> usize {
     let mut i = skip_ws(s, i);
-    match s.get(i) {
-        Some(b'"') => skip_string(s, i),
-        Some(b'[' | b'{') => {
-            // Count brackets, skipping strings. Valid input keeps this balanced.
-            let mut depth = 0usize;
-            while let Some(&b) = s.get(i) {
-                match b {
-                    b'"' => {
-                        i = skip_string(s, i);
-                        continue;
-                    }
-                    b'[' | b'{' => depth += 1,
-                    b']' | b'}' => {
-                        depth = depth.saturating_sub(1);
-                        if depth == 0 {
-                            return i + 1;
-                        }
-                    }
-                    _ => {}
-                }
-                i += 1;
-            }
-            i
-        }
-        _ => {
-            while let Some(&b) = s.get(i) {
+    let scalar = !matches!(s.get(i), Some(b'"' | b'[' | b'{'));
+    let mut depth = 0usize;
+    let mut in_string = false;
+    let mut escaped = false;
+    let mut done = false;
+    while !done {
+        match s.get(i).copied() {
+            None => done = true,
+            Some(b) if scalar => {
                 if matches!(b, b',' | b']' | b'}' | b' ' | b'\t' | b'\n' | b'\r') {
-                    break;
+                    done = true;
+                } else {
+                    i += 1;
+                }
+            }
+            Some(b) => {
+                if in_string {
+                    if escaped {
+                        escaped = false;
+                    } else if b == b'\\' {
+                        escaped = true;
+                    } else if b == b'"' {
+                        in_string = false;
+                        done = depth == 0;
+                    }
+                } else {
+                    match b {
+                        b'"' => in_string = true,
+                        b'[' | b'{' => depth += 1,
+                        b']' | b'}' => {
+                            depth = depth.saturating_sub(1);
+                            done = depth == 0;
+                        }
+                        _ => {}
+                    }
                 }
                 i += 1;
             }
-            i
         }
     }
+    i
 }
 
 fn skip_ws(s: &[u8], mut i: usize) -> usize {
     while let Some(b' ' | b'\t' | b'\n' | b'\r') = s.get(i) {
         i += 1;
-    }
-    i
-}
-
-/// `i` is at an opening quote. Returns the index after the closing quote.
-fn skip_string(s: &[u8], mut i: usize) -> usize {
-    i += 1;
-    while let Some(&b) = s.get(i) {
-        match b {
-            b'\\' => i += 2,
-            b'"' => return i + 1,
-            _ => i += 1,
-        }
     }
     i
 }
@@ -376,8 +571,8 @@ fn kind_at(s: &[u8], i: usize) -> Kind {
 }
 
 impl<'a> Val<'a> {
-    fn at(src: &'a str, i: usize) -> Val<'a> {
-        let s = src.as_bytes();
+    fn at(src: Src<'a>, i: usize) -> Val<'a> {
+        let s = src.bytes;
         let start = skip_ws(s, i);
         Val {
             src,
@@ -393,7 +588,12 @@ impl<'a> Val<'a> {
 
     /// The value's JSON text, exactly as in the input.
     pub fn raw(&self) -> &'a str {
-        self.src.get(self.start..self.end).unwrap_or("")
+        self.src.text(self.start, self.end)
+    }
+
+    /// The value's JSON bytes, exactly as in the input.
+    pub fn raw_bytes(&self) -> &'a [u8] {
+        self.src.bytes(self.start, self.end)
     }
 
     pub fn is_null(&self) -> bool {
@@ -401,9 +601,8 @@ impl<'a> Val<'a> {
     }
 
     pub fn as_bool(&self) -> Option<bool> {
-        match (self.kind, self.raw()) {
-            (Kind::Bool, "true") => Some(true),
-            (Kind::Bool, _) => Some(false),
+        match self.kind {
+            Kind::Bool => Some(self.raw_bytes() == b"true"),
             _ => None,
         }
     }
@@ -412,15 +611,18 @@ impl<'a> Val<'a> {
         if self.kind != Kind::Number {
             return None;
         }
-        parse_i64(self.raw().as_bytes())
+        parse_i64(self.raw_bytes())
     }
 
     pub fn as_str(&self) -> Option<JStr<'a>> {
         if self.kind != Kind::String {
             return None;
         }
-        let r = self.src.get(self.start + 1..self.end.saturating_sub(1)).unwrap_or("");
-        Some(JStr { raw: r })
+        Some(JStr {
+            src: self.src,
+            start: self.start + 1,
+            end: self.end.saturating_sub(1),
+        })
     }
 
     /// Items of an array. Empty for other kinds.
@@ -477,7 +679,7 @@ impl<'a> Val<'a> {
 }
 
 pub struct Items<'a> {
-    src: &'a str,
+    src: Src<'a>,
     pos: usize,
     end: usize,
 }
@@ -486,7 +688,7 @@ impl<'a> Iterator for Items<'a> {
     type Item = Val<'a>;
 
     fn next(&mut self) -> Option<Val<'a>> {
-        let s = self.src.as_bytes();
+        let s = self.src.bytes;
         let i = skip_ws(s, self.pos);
         if i + 1 >= self.end || s.get(i) == Some(&b']') {
             self.pos = self.end;
@@ -504,7 +706,7 @@ impl<'a> Iterator for Items<'a> {
 }
 
 pub struct Members<'a> {
-    src: &'a str,
+    src: Src<'a>,
     pos: usize,
     end: usize,
 }
@@ -513,15 +715,17 @@ impl<'a> Iterator for Members<'a> {
     type Item = (JStr<'a>, Val<'a>);
 
     fn next(&mut self) -> Option<(JStr<'a>, Val<'a>)> {
-        let s = self.src.as_bytes();
+        let s = self.src.bytes;
         let i = skip_ws(s, self.pos);
         if i + 1 >= self.end || s.get(i) != Some(&b'"') {
             self.pos = self.end;
             return None;
         }
-        let key_end = skip_string(s, i);
+        let key_end = skip_value(s, i);
         let key = JStr {
-            raw: self.src.get(i + 1..key_end.saturating_sub(1)).unwrap_or(""),
+            src: self.src,
+            start: i + 1,
+            end: key_end.saturating_sub(1),
         };
         let colon = skip_ws(s, key_end);
         let v = Val::at(self.src, colon + 1);
@@ -535,11 +739,26 @@ impl<'a> Iterator for Members<'a> {
     }
 }
 
+/// Decodes UTF-8 at the start of `b` (input the parser already checked).
+fn utf8_at(b: &[u8]) -> Option<(char, usize)> {
+    let lead = *b.first()?;
+    let cont = |k: usize| b.get(k).map(|x| u32::from(x & 0x3F));
+    let (code, len) = match lead {
+        0x00..=0x7F => (u32::from(lead), 1),
+        0xC0..=0xDF => ((u32::from(lead & 0x1F) << 6) | cont(1)?, 2),
+        0xE0..=0xEF => ((u32::from(lead & 0x0F) << 12) | (cont(1)? << 6) | cont(2)?, 3),
+        _ => (
+            (u32::from(lead & 0x07) << 18) | (cont(1)? << 12) | (cont(2)? << 6) | cont(3)?,
+            4,
+        ),
+    };
+    Some((char::from_u32(code)?, len))
+}
+
 /// Decodes the escapes of a validated JSON string, one char at a time.
 pub struct Chars<'a> {
     b: &'a [u8],
     i: usize,
-    s: &'a str,
 }
 
 impl Iterator for Chars<'_> {
@@ -548,8 +767,8 @@ impl Iterator for Chars<'_> {
     fn next(&mut self) -> Option<char> {
         let b = *self.b.get(self.i)?;
         if b != b'\\' {
-            let c = self.s.get(self.i..)?.chars().next()?;
-            self.i += c.len_utf8();
+            let (c, len) = utf8_at(self.b.get(self.i..)?)?;
+            self.i += len;
             return Some(c);
         }
         let e = *self.b.get(self.i + 1)?;
@@ -589,36 +808,41 @@ impl Chars<'_> {
 impl<'a> JStr<'a> {
     /// The text between the quotes, still escaped.
     pub fn raw(&self) -> &'a str {
-        self.raw
+        self.src.text(self.start, self.end)
+    }
+
+    /// The bytes between the quotes, still escaped.
+    pub fn raw_bytes(&self) -> &'a [u8] {
+        self.src.bytes(self.start, self.end)
+    }
+
+    fn has_escapes(&self) -> bool {
+        self.raw_bytes().contains(&b'\\')
     }
 
     /// The text without escapes, when it has none.
     pub fn plain(&self) -> Option<&'a str> {
-        if self.raw.as_bytes().contains(&b'\\') {
-            None
-        } else {
-            Some(self.raw)
-        }
+        if self.has_escapes() { None } else { Some(self.raw()) }
     }
 
     pub fn chars(&self) -> Chars<'a> {
         Chars {
-            b: self.raw.as_bytes(),
+            b: self.raw_bytes(),
             i: 0,
-            s: self.raw,
         }
     }
 
     /// Compares the decoded text with `want`.
     pub fn is(&self, want: &str) -> bool {
-        match self.plain() {
-            Some(p) => p.as_bytes() == want.as_bytes(),
-            None => self.chars().eq(want.chars()),
+        if self.has_escapes() {
+            self.chars().eq(want.chars())
+        } else {
+            self.raw_bytes() == want.as_bytes()
         }
     }
 
     pub fn is_empty(&self) -> bool {
-        self.raw.is_empty()
+        self.start >= self.end
     }
 
     /// Writes the decoded text.
@@ -660,11 +884,12 @@ pub fn put_escaped(sink: &mut dyn Sink, s: &str) -> Result<(), Full> {
         if let Some(e) = esc {
             sink.put(s.get(run..i).unwrap_or(""))?;
             if e.is_empty() {
-                let hex = b"0123456789abcdef";
-                let hi = hex.get(usize::from(b >> 4)).copied().unwrap_or(b'0');
-                let lo = hex.get(usize::from(b & 0xF)).copied().unwrap_or(b'0');
-                let tmp = [b'\\', b'u', b'0', b'0', hi, lo];
-                sink.put(core::str::from_utf8(&tmp).unwrap_or(""))?;
+                // `\u00XX`. The digits are one-byte slices of an ASCII string.
+                const HEX: &str = "0123456789abcdef";
+                let (hi, lo) = (usize::from(b >> 4), usize::from(b & 0xF));
+                sink.put("\\u00")?;
+                sink.put(HEX.get(hi..hi + 1).unwrap_or("0"))?;
+                sink.put(HEX.get(lo..lo + 1).unwrap_or("0"))?;
             } else {
                 sink.put(e)?;
             }
@@ -903,11 +1128,108 @@ mod tests {
     }
 
     #[test]
+    fn bytes_and_utf8() {
+        let src = "{\"k\":\"héllo 😀\",\"n\":[1,true]}";
+        let a = parse(src).unwrap();
+        let b = parse_bytes(src.as_bytes()).unwrap();
+        assert_eq!(a.raw(), b.raw());
+        assert!(b.str_is("k", "héllo 😀"));
+        assert_eq!(b.get("n").unwrap().items().count(), 2);
+        let mut out = Buf::<64>::new();
+        b.str_at("k").unwrap().decode_into(&mut out).unwrap();
+        assert_eq!(out.as_str(), "héllo 😀");
+        // Invalid UTF-8 inside strings is rejected; outside strings any non-ASCII byte is.
+        for bad in [
+            &b"\"\xff\""[..],
+            b"\"\xc0\xaf\"",         // overlong
+            b"\"\xed\xa0\x80\"",     // surrogate
+            b"\"\xf4\x90\x80\x80\"", // above U+10FFFF
+            b"\"\xe2\x82\"",         // cut short
+            b"\xc3\xa9",             // outside a string
+        ] {
+            assert!(parse_bytes(bad).is_err(), "{bad:?}");
+        }
+        for good in [
+            &b"\"\xc3\xa9\""[..],
+            b"\"\xe2\x82\xac\"",
+            b"\"\xf0\x9f\x98\x80\"",
+            b"\"\xef\xbf\xbf\"",
+        ] {
+            assert!(parse_bytes(good).is_ok(), "{good:?}");
+        }
+    }
+
+    /// `parse_bytes` accepts exactly the valid JSON texts that are valid UTF-8.
+    #[test]
+    fn parse_bytes_agrees_with_std_utf8() {
+        let mut seeds: std::vec::Vec<std::vec::Vec<u8>> = std::vec::Vec::new();
+        for b0 in [
+            0x22u8, 0x41, 0x5c, 0x7f, 0x80, 0xbf, 0xc2, 0xdf, 0xe0, 0xed, 0xef, 0xf0, 0xf4, 0xf5, 0xff,
+        ] {
+            for b1 in [0x80u8, 0x8f, 0x90, 0x9f, 0xa0, 0xbf, 0xc0, 0x41] {
+                for b2 in [0x80u8, 0xbf, 0x22, 0x41] {
+                    seeds.push(std::vec![b'"', b0, b1, b2, b'"']);
+                    seeds.push(std::vec![b'"', b0, b1, b2, 0x80, b'"']);
+                }
+            }
+        }
+        for v in &seeds {
+            let ours = parse_bytes(v).is_ok();
+            let std_way = core::str::from_utf8(v).ok().is_some_and(|t| parse(t).is_ok());
+            assert_eq!(ours, std_way, "{v:x?}");
+        }
+    }
+
+    #[test]
     fn depth_limit() {
         let deep: String = "[".repeat(MAX_DEPTH + 1) + &"]".repeat(MAX_DEPTH + 1);
         assert_eq!(parse(&deep).unwrap_err().kind, ErrorKind::TooDeep);
         let fine: String = "[".repeat(MAX_DEPTH - 1) + &"]".repeat(MAX_DEPTH - 1);
         assert!(parse(&fine).is_ok());
+    }
+
+    /// Same answers as the standard library on tricky inputs and a wide spread of values.
+    #[test]
+    #[cfg_attr(
+        miri,
+        ignore = "200,000 values are too slow in Miri; the other tests cover the same code"
+    )]
+    fn parse_i64_matches_std() {
+        let fixed: [&[u8]; 16] = [
+            b"0",
+            b"-0",
+            b"00012",
+            b"-00012",
+            b"9223372036854775807",
+            b"9223372036854775808",
+            b"-9223372036854775808",
+            b"-9223372036854775809",
+            b"99999999999999999999",
+            b"18446744073709551615",
+            b"18446744073709551616",
+            b"000000000000000000000000001",
+            b"1a",
+            b"",
+            b"-",
+            b"+1",
+        ];
+        for f in fixed {
+            let std_way = core::str::from_utf8(f)
+                .ok()
+                .filter(|t| !t.starts_with('+'))
+                .and_then(|t| t.parse::<i64>().ok());
+            assert_eq!(parse_i64(f), std_way, "{:?}", core::str::from_utf8(f));
+        }
+        let mut x: u64 = 0x2545_F491_4F6C_DD1D;
+        for _ in 0..200_000 {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            for v in [x as i64, (x >> (x % 64)) as i64, -((x >> (x % 64)) as i64)] {
+                let t = std::format!("{v}");
+                assert_eq!(parse_i64(t.as_bytes()), Some(v));
+            }
+        }
     }
 
     #[test]
@@ -963,30 +1285,30 @@ mod proofs {
     /// The parser never panics, and accepts only input that the navigation
     /// helpers can walk without going out of bounds.
     #[kani::proof]
-    #[kani::unwind(7)]
+    #[kani::unwind(14)]
     fn parse_never_panics() {
+        // Any bytes, not only valid UTF-8: `parse_bytes` must reject the rest.
         let bytes: [u8; 5] = kani::any();
         let len: usize = kani::any_where(|l| *l <= 5);
-        if let Ok(s) = core::str::from_utf8(bytes.get(..len).unwrap_or(&[])) {
-            if let Ok(v) = parse(s) {
-                assert!(v.raw().len() <= s.len());
-                for item in v.items() {
-                    assert!(item.raw().len() <= s.len());
-                }
+        let input = bytes.get(..len).unwrap_or(&[]);
+        if let Ok(v) = parse_bytes(input) {
+            assert!(v.raw_bytes().len() <= input.len());
+            for item in v.items() {
+                assert!(item.raw_bytes().len() <= input.len());
             }
         }
     }
 
     /// Writing any char as a JSON string gives quoted text without raw control bytes.
     #[kani::proof]
-    #[kani::unwind(6)]
+    #[kani::unwind(10)]
     fn write_str_escapes_quotes() {
         let c: char = kani::any();
         let mut buf = [0u8; 4];
         let mut out = crate::sink::Buf::<16>::new();
         assert!(put_str(&mut out, c.encode_utf8(&mut buf)).is_ok());
-        let s = out.as_str();
-        assert!(s.starts_with('"') && s.ends_with('"') && s.len() >= 2);
-        assert!(!s.bytes().any(|b| b < 0x20));
+        let s = out.as_bytes();
+        assert!(s.first() == Some(&b'"') && s.last() == Some(&b'"') && s.len() >= 2);
+        assert!(!s.iter().any(|b| *b < 0x20));
     }
 }

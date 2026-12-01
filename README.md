@@ -442,20 +442,13 @@ ACME_LIVE=1 scripts/check.sh test asan tsan live   # also call the real model
 | `asan`, `tsan`, `rtsan` | Runs the tests under AddressSanitizer, ThreadSanitizer, and RealtimeSanitizer. With `ACME_LIVE=1`, the tests also call the real model through the Swift bridge. |
 | `msan`, `lsan`, `cfi` | MemorySanitizer, LeakSanitizer, and CFI for acme-core. They run on Linux only; on macOS the step prints why it is skipped. They have not been run yet. |
 | `kani` | Proves properties of acme-core with the Kani model checker. Uses Kani's `-Z function-contracts` and `-Z stubbing`: some steps are proven on their own (with a contract) and then used in larger proofs. |
-| `fuzz` | Runs each `cargo fuzz` target (13 targets) for `FUZZ_SECONDS`. |
+| `fuzz` | Runs each `cargo fuzz` target (16 targets) for `FUZZ_SECONDS`. |
 | `live` | Tests with the real model, and the ACP smoke test. |
 
-> **Status: Kani does not pass yet.** On the current code, 10 of 24 proofs
-> pass: `config::project_never_loosens`,
-> `models::pick_only_returns_usable_models`,
-> `prompt::tool_room_keeps_context_bounded`, `policy::mode_names_round_trip`,
-> `sink::buf_is_bounded_and_valid`, `tools::group_names_round_trip`, and the
-> four `time` proofs. 1 times out after 10 minutes
-> (`models::status_names_round_trip`). 13 have not finished a run on the
-> current code yet. Work continues; this note changes when all proofs pass.
-> All other checks in the table pass.
+> **Status:** all 82 Kani harnesses pass. A full run takes several hours,
+> because some proofs are split into many harnesses (see below).
 
-The Kani proofs are meant to show, for example:
+The Kani proofs show, for example:
 
 - The deny list always wins, in every mode.
 - Outside `bypass`, a write outside trusted folders is never allowed
@@ -467,24 +460,45 @@ The Kani proofs are meant to show, for example:
 - Paths after normalization are absolute and have no `.` or `..`.
 - The AGENTS.md text never exceeds its budget.
 - Tool results never push the context past its share of the window.
-- Integer output converts back exactly. Dates convert back exactly for any
-  day within about ±1 million years (the date steps are proven one by one
+- Integer output converts back exactly, for every `i64`.
+- A JSON-RPC response carries the request id's text exactly as given.
+- Dates convert back exactly for any day within about ±1 million years (the date steps are proven one by one
   with contracts, then the round trip is proven from those contracts).
 
 The fuzz targets check the same properties on larger inputs. They also
-compare new code with the earlier allocating code where it was rewritten
-(`path_equiv`; the unit tests do the same for AGENTS.md merging).
+compare new code with the earlier code where it was rewritten: `path_equiv`
+(paths), `shell_equiv` (the shell reader, now one state machine over bytes),
+and `json_equiv` (the JSON reader, now one loop with no recursion; it must
+give the same error kinds and positions). `rpc_int_id` writes a response
+for any `i64` id and reads the id back. The unit tests do the same for
+AGENTS.md merging.
 
 ### What the checks do not cover
 
 - Kani proofs use small, bounded inputs. Fuzzing covers larger inputs.
+- Some proofs are split into several harnesses that together cover every
+  input: paths (all 121 paths of up to 4 bytes over `/`, `.`, `a`, in 22
+  parts), integer output (by number of digits, 19 parts), and the JSON-RPC
+  id (by id length, 20 parts). Each part finishes in minutes; one harness
+  for all inputs did not finish.
+- That a reader finds an integer id in a JSON-RPC response is checked by
+  the `rpc_int_id` fuzz target, not by Kani. Kani does not finish when it
+  parses a long message with unknown bytes. Kani does prove the two other
+  steps: the response holds the id text exactly, and that text reads back
+  as the same number.
 - Miri cannot run Swift code or start processes. These four tests are
   skipped in Miri:
   - `exec::tests::commands` (starts `/bin/sh`)
   - `fm::tests::live_tool_call`, `live_models_report`, `live_pcc` (call the
     real model through Swift)
 
-  They run in the normal tests and under the sanitizers. Miri does run the
+  In acme-core, three tests that loop over many values are skipped in Miri
+  because they are too slow there: `sink::tests::integers_match_std` and
+  `json::tests::parse_i64_matches_std` (200,000 values each; Kani proves
+  the integer round trip), and `time::tests::every_day_of_an_era` (146,097
+  days; Kani proves that case).
+
+  They all run in the normal tests and under the sanitizers. Miri does run the
   Rust side of the bridge callbacks (`respond_callbacks_round_trip`,
   `text_wait_round_trip`), with a second thread in place of Swift. Miri
   prints an "integer-to-pointer cast" warning there; it is expected, because

@@ -71,9 +71,19 @@ pub const NAME_SHOWN: usize = 64;
 pub struct Name(Buf<NAME_SHOWN>);
 
 impl Name {
-    fn of(s: &str) -> Name {
+    /// Keeps up to [`NAME_SHOWN`] bytes of a program name, cut at a character
+    /// boundary. The name is a whole word of a `&str`, so this stays valid UTF-8.
+    /// Kept as bytes; text is made only when the name is shown.
+    fn of(name: &[u8]) -> Name {
+        let mut end = name.len().min(NAME_SHOWN);
+        // Do not stop inside a character: back off continuation bytes.
+        while end > 0 && end < name.len() && name.get(end).is_some_and(|c| (0x80..0xC0).contains(c)) {
+            end -= 1;
+        }
         let mut b = Buf::new();
-        let _ = b.put(crate::text::prefix(s, NAME_SHOWN));
+        for &c in name.get(..end).unwrap_or(&[]) {
+            let _ = b.push_byte(c);
+        }
         Name(b)
     }
 
@@ -196,9 +206,14 @@ pub struct Policy<'a> {
 }
 
 pub fn pattern_matches(pattern: &str, name: &str) -> bool {
+    pattern_matches_bytes(pattern, name.as_bytes())
+}
+
+/// [`pattern_matches`] for a name given as bytes.
+pub fn pattern_matches_bytes(pattern: &str, name: &[u8]) -> bool {
     match pattern.strip_suffix('*') {
-        Some(prefix) => name.as_bytes().starts_with(prefix.as_bytes()),
-        None => pattern == name,
+        Some(prefix) => name.starts_with(prefix.as_bytes()),
+        None => pattern.as_bytes() == name,
     }
 }
 
@@ -222,8 +237,8 @@ impl<'a> Policy<'a> {
         self.allow.iter().any(|p| pattern_matches(p, name))
     }
 
-    fn denied_entry(&self, name: &str) -> Option<&'a str> {
-        self.deny.iter().copied().find(|p| pattern_matches(p, name))
+    fn denied_entry(&self, name: &[u8]) -> Option<&'a str> {
+        self.deny.iter().copied().find(|p| pattern_matches_bytes(p, name))
     }
 
     pub fn check<'b>(&self, action: &Action<'b>) -> Decision<'b>
@@ -271,11 +286,11 @@ impl<'a> Policy<'a> {
     {
         let mut denied: Option<&'a str> = None;
         let mut not_allowed: Option<Name> = None;
-        let summary = shell::analyze(command, |prog| {
+        let summary = shell::analyze_bytes::<{ shell::MAX_WORD }>(command.as_bytes(), &mut |prog| {
             if denied.is_none() {
                 denied = self.denied_entry(prog);
             }
-            if not_allowed.is_none() && !self.allowed(prog) {
+            if not_allowed.is_none() && !self.allow.iter().any(|p| pattern_matches_bytes(p, prog)) {
                 not_allowed = Some(Name::of(prog));
             }
         });
@@ -440,14 +455,9 @@ mod proofs {
         }
     }
 
-    /// Whatever the mode and allow list, a denied program is never run.
-    #[kani::proof]
-    #[kani::unwind(8)]
-    fn deny_always_wins() {
-        let allow: &[&str] = if kani::any() { &["rm"] } else { &[] };
-        let trusted: &[&str] = if kani::any() { &["/"] } else { &[] };
+    fn check_denied(mode: Mode, allow: &[&str], trusted: &[&str]) {
         let p = Policy {
-            mode: any_mode(),
+            mode,
             trusted,
             allow,
             deny: &["rm"],
@@ -457,6 +467,30 @@ mod proofs {
             cwd: "/",
         });
         assert!(matches!(d, Decision::Deny(_)));
+    }
+
+    /// Whatever the mode and allow list, a denied program is never run.
+    /// All 16 combinations (4 modes, allow list with or without `rm`, `/`
+    /// trusted or not) are checked one by one.
+    #[kani::proof]
+    #[kani::unwind(20)]
+    fn deny_always_wins() {
+        check_denied(Mode::Bypass, &["rm"], &["/"]);
+        check_denied(Mode::Bypass, &["rm"], &[]);
+        check_denied(Mode::Bypass, &[], &["/"]);
+        check_denied(Mode::Bypass, &[], &[]);
+        check_denied(Mode::Trusted, &["rm"], &["/"]);
+        check_denied(Mode::Trusted, &["rm"], &[]);
+        check_denied(Mode::Trusted, &[], &["/"]);
+        check_denied(Mode::Trusted, &[], &[]);
+        check_denied(Mode::Allowlist, &["rm"], &["/"]);
+        check_denied(Mode::Allowlist, &["rm"], &[]);
+        check_denied(Mode::Allowlist, &[], &["/"]);
+        check_denied(Mode::Allowlist, &[], &[]);
+        check_denied(Mode::Ask, &["rm"], &["/"]);
+        check_denied(Mode::Ask, &["rm"], &[]);
+        check_denied(Mode::Ask, &[], &["/"]);
+        check_denied(Mode::Ask, &[], &[]);
     }
 
     /// Outside bypass, a file outside every trusted folder is never auto-allowed.

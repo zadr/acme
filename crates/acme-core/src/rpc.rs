@@ -46,7 +46,16 @@ fn valid_id(v: &Val<'_>) -> bool {
 }
 
 pub fn parse(line: &str) -> Result<Msg<'_>, Bad<'_>> {
-    let v = json::parse(line).map_err(|_| Bad {
+    from_json(json::parse(line))
+}
+
+/// [`parse`] for bytes (checks that strings are valid UTF-8).
+pub fn parse_bytes(line: &[u8]) -> Result<Msg<'_>, Bad<'_>> {
+    from_json(json::parse_bytes(line))
+}
+
+fn from_json(v: Result<Val<'_>, json::Error>) -> Result<Msg<'_>, Bad<'_>> {
+    let v = v.map_err(|_| Bad {
         id: None,
         code: PARSE_ERROR,
         message: "parse error",
@@ -59,16 +68,38 @@ pub fn parse(line: &str) -> Result<Msg<'_>, Bad<'_>> {
     if v.kind() != JKind::Object {
         return Err(invalid(None));
     }
-    let id = v.get("id");
+    // One pass over the members. Like `Val::get`, the first of a repeated
+    // key wins.
+    let (mut id, mut jsonrpc, mut params, mut method, mut result, mut error) = (None, None, None, None, None, None);
+    for (k, val) in v.members() {
+        let slot = if k.is("id") {
+            &mut id
+        } else if k.is("jsonrpc") {
+            &mut jsonrpc
+        } else if k.is("params") {
+            &mut params
+        } else if k.is("method") {
+            &mut method
+        } else if k.is("result") {
+            &mut result
+        } else if k.is("error") {
+            &mut error
+        } else {
+            continue;
+        };
+        if slot.is_none() {
+            *slot = Some(val);
+        }
+    }
     if let Some(i) = &id
         && !valid_id(i)
     {
         return Err(invalid(None));
     }
-    if !v.str_is("jsonrpc", "2.0") {
+    if !jsonrpc.and_then(|j: Val<'_>| j.as_str()).is_some_and(|j| j.is("2.0")) {
         return Err(invalid(id));
     }
-    let params = v.get("params").filter(|p| !p.is_null());
+    let params = params.filter(|p: &Val<'_>| !p.is_null());
     if let Some(p) = &params
         && !matches!(p.kind(), JKind::Object | JKind::Array)
     {
@@ -82,7 +113,7 @@ pub fn parse(line: &str) -> Result<Msg<'_>, Bad<'_>> {
         result: None,
         error: None,
     };
-    match (v.get("method"), id) {
+    match (method, id) {
         (Some(m), _) if m.kind() != JKind::String => Err(invalid(id)),
         (Some(m), Some(_)) => Ok(Msg {
             method: m.as_str(),
@@ -94,8 +125,7 @@ pub fn parse(line: &str) -> Result<Msg<'_>, Bad<'_>> {
             ..base
         }),
         (None, Some(_)) => {
-            let result = v.get("result");
-            let error = v.get("error").filter(|e| e.kind() == JKind::Object);
+            let error = error.filter(|e: &Val<'_>| e.kind() == JKind::Object);
             if result.is_none() && error.is_none() {
                 return Err(invalid(id));
             }
@@ -269,21 +299,185 @@ mod proofs {
     use super::*;
     use crate::sink::Buf;
 
-    /// An integer id written in a response is read back unchanged.
-    #[kani::proof]
-    #[kani::unwind(48)]
-    fn int_id_round_trips() {
-        let id: i64 = kani::any();
-        let mut idb = Buf::<24>::new();
-        assert!(crate::sink::put_i64(&mut idb, id).is_ok());
+    /// Passes output to `inner`, but where the writer puts the text `#`,
+    /// writes the bytes `id` instead. `ok` hands its id text to the sink
+    /// unchanged (`Writer::raw`), so this gives the same response as passing
+    /// those bytes as text, without `str::from_utf8` (very slow in Kani).
+    struct WithId<'b> {
+        inner: &'b mut Buf<64>,
+        id: &'b [u8],
+    }
+
+    impl Sink for WithId<'_> {
+        fn put(&mut self, s: &str) -> Result<(), Full> {
+            if s == "#" {
+                let mut r = Ok(());
+                for &b in self.id {
+                    if r.is_ok() {
+                        r = self.inner.push_byte(b);
+                    }
+                }
+                r
+            } else {
+                self.inner.put(s)
+            }
+        }
+    }
+
+    /// `ok` writes the id's text exactly as given: the response is
+    /// `{"jsonrpc":"2.0","id":` + id + `,"result":null}`, for any id text of
+    /// up to 20 bytes (every `i64` is at most 20 bytes).
+    ///
+    /// With `sink::proofs::integers_round_trip_*` (the text of `put_i64(v)`
+    /// reads back as `v`), this covers how a response carries an integer id.
+    /// That the reader then finds that id is checked by the `rpc` fuzz
+    /// target: Kani does not finish when parsing a long message that has
+    /// symbolic bytes. Split by id length (1 to 20).
+    fn ok_writes_id_with_len(len: usize) {
+        let bytes: [u8; 20] = kani::any();
+        let id = &bytes[..len];
+        kani::assume(id.iter().all(|b| b.is_ascii_digit() || *b == b'-'));
         let mut out = Buf::<64>::new();
+        let mut sink = WithId { inner: &mut out, id };
         assert!(
-            ok(&mut out, idb.as_str(), |w| {
+            ok(&mut sink, "#", |w| {
                 w.null();
             })
             .is_ok()
         );
-        let m = parse(out.as_str());
-        assert!(m.is_ok_and(|m| m.int_id() == Some(id)));
+        const PRE: &[u8] = br#"{"jsonrpc":"2.0","id":"#;
+        const POST: &[u8] = br#","result":null}"#;
+        let text = out.as_bytes();
+        assert!(text.len() == PRE.len() + len + POST.len());
+        for (i, b) in text.iter().enumerate() {
+            let want = if i < PRE.len() {
+                PRE.get(i)
+            } else if i < PRE.len() + len {
+                bytes.get(i - PRE.len())
+            } else {
+                POST.get(i - PRE.len() - len)
+            };
+            assert!(want == Some(b));
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(66)]
+    fn ok_writes_id_as_given_01() {
+        ok_writes_id_with_len(1);
+    }
+
+    #[kani::proof]
+    #[kani::unwind(66)]
+    fn ok_writes_id_as_given_02() {
+        ok_writes_id_with_len(2);
+    }
+
+    #[kani::proof]
+    #[kani::unwind(66)]
+    fn ok_writes_id_as_given_03() {
+        ok_writes_id_with_len(3);
+    }
+
+    #[kani::proof]
+    #[kani::unwind(66)]
+    fn ok_writes_id_as_given_04() {
+        ok_writes_id_with_len(4);
+    }
+
+    #[kani::proof]
+    #[kani::unwind(66)]
+    fn ok_writes_id_as_given_05() {
+        ok_writes_id_with_len(5);
+    }
+
+    #[kani::proof]
+    #[kani::unwind(66)]
+    fn ok_writes_id_as_given_06() {
+        ok_writes_id_with_len(6);
+    }
+
+    #[kani::proof]
+    #[kani::unwind(66)]
+    fn ok_writes_id_as_given_07() {
+        ok_writes_id_with_len(7);
+    }
+
+    #[kani::proof]
+    #[kani::unwind(66)]
+    fn ok_writes_id_as_given_08() {
+        ok_writes_id_with_len(8);
+    }
+
+    #[kani::proof]
+    #[kani::unwind(66)]
+    fn ok_writes_id_as_given_09() {
+        ok_writes_id_with_len(9);
+    }
+
+    #[kani::proof]
+    #[kani::unwind(66)]
+    fn ok_writes_id_as_given_10() {
+        ok_writes_id_with_len(10);
+    }
+
+    #[kani::proof]
+    #[kani::unwind(66)]
+    fn ok_writes_id_as_given_11() {
+        ok_writes_id_with_len(11);
+    }
+
+    #[kani::proof]
+    #[kani::unwind(66)]
+    fn ok_writes_id_as_given_12() {
+        ok_writes_id_with_len(12);
+    }
+
+    #[kani::proof]
+    #[kani::unwind(66)]
+    fn ok_writes_id_as_given_13() {
+        ok_writes_id_with_len(13);
+    }
+
+    #[kani::proof]
+    #[kani::unwind(66)]
+    fn ok_writes_id_as_given_14() {
+        ok_writes_id_with_len(14);
+    }
+
+    #[kani::proof]
+    #[kani::unwind(66)]
+    fn ok_writes_id_as_given_15() {
+        ok_writes_id_with_len(15);
+    }
+
+    #[kani::proof]
+    #[kani::unwind(66)]
+    fn ok_writes_id_as_given_16() {
+        ok_writes_id_with_len(16);
+    }
+
+    #[kani::proof]
+    #[kani::unwind(66)]
+    fn ok_writes_id_as_given_17() {
+        ok_writes_id_with_len(17);
+    }
+
+    #[kani::proof]
+    #[kani::unwind(66)]
+    fn ok_writes_id_as_given_18() {
+        ok_writes_id_with_len(18);
+    }
+
+    #[kani::proof]
+    #[kani::unwind(66)]
+    fn ok_writes_id_as_given_19() {
+        ok_writes_id_with_len(19);
+    }
+
+    #[kani::proof]
+    #[kani::unwind(66)]
+    fn ok_writes_id_as_given_20() {
+        ok_writes_id_with_len(20);
     }
 }
